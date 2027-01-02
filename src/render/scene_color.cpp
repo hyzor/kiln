@@ -32,7 +32,8 @@ void record_scene_color_capture(VkCommandBuffer cmd, RenderGraph& graph, const S
     const VkExtent2D extent = color.extent;
     KILN_ASSERT(color_copy.extent.width == extent.width && color_copy.extent.height == extent.height &&
                     depth.extent.width == extent.width && depth.extent.height == extent.height &&
-                    depth_copy.extent.width == extent.width && depth_copy.extent.height == extent.height,
+                    depth_copy.extent.width == extent.width && depth_copy.extent.height == extent.height &&
+                    color_copy.format == color.format && depth_copy.format == depth.format,
                 "the scene copies must match the color and depth targets");
     vkCmdEndRendering(cmd);
     graph.begin_pass(cmd, "scene copy",

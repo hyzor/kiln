@@ -73,10 +73,25 @@ namespace kiln {
 
 class GpuContext;
 
+// What a renderer can do. One that is off creates no pipeline and loads no shader, and its images aren't created, except
+// 1x1 shadow maps that stay empty, as lit shaders always have them bound. Calling a function of a feature that is off is
+// an assertion, and does nothing without them.
+struct RendererFeatures {
+    bool meshes = true;      // draw_meshes(), add_material(), meshes(), and the lighting environment and motion vectors
+    bool sky = true;         // draw_sky()
+    bool shadows = true;     // draw_shadows(); needs meshes
+    bool reflections = true; // capture_reflection_probe(); needs meshes and the sky, which it draws
+    bool occlusion = true;   // draw_ambient_occlusion(); needs meshes
+    bool scene_copy = true;  // capture_scene_color(), for transparent materials
+    bool particles = true;   // draw_particles()
+};
+
 struct RendererDesc {
     PresentMode present_mode = PresentMode::Mailbox;
     std::filesystem::path pipeline_cache_path; // empty: the pipeline cache isn't loaded or saved
     MeshPoolDesc mesh_pool{.max_vertices = 256 * 1024, .max_indices = 1024 * 1024}; // 9 MiB + 4 MiB
+    // A feature whose needs are off is off too, so a program without meshes only has to say that.
+    RendererFeatures features;
     EnvironmentDesc environment;
     ShadowMapDesc shadow_map;
     ReflectionProbeDesc reflection_probe;
@@ -204,11 +219,10 @@ public:
     // Adds a material (a fragment shader lit through lighting.glsl, see MaterialDesc in mesh_draw.hpp) for
     // draw_meshes(), and returns its index for MeshDraw::material / MeshRenderer::material. Call at load time: it
     // creates pipelines (through the pipeline cache).
-    [[nodiscard]] std::expected<std::uint32_t, std::string> add_material(const MaterialDesc& desc)
-    {
-        return add_lit_material(gpu_, pipeline_cache_, lit_, desc);
-    }
+    [[nodiscard]] std::expected<std::uint32_t, std::string> add_material(const MaterialDesc& desc);
 
+    // RendererDesc::features, without those whose needs are off.
+    [[nodiscard]] const RendererFeatures& features() const noexcept { return features_; }
     // RendererDesc::taa_samples after clamping; 1 when temporal anti-aliasing is off (don't jitter then).
     [[nodiscard]] std::uint32_t taa_samples() const noexcept { return taa_samples_; }
     // The next end_frame() resolves without history (its output is that frame alone): call on camera cuts
@@ -289,9 +303,10 @@ private:
     Renderer(GpuContext& gpu, Window& window, Swapchain swapchain) noexcept;
 
     [[nodiscard]] std::expected<void, std::string> create_frame_slots();
-    [[nodiscard]] std::expected<void, std::string> create_pipelines();
-    [[nodiscard]] std::expected<void, std::string> create_sky_pipeline();
-    [[nodiscard]] std::expected<void, std::string> create_lit_pipeline();
+    // For the swapchain's format, so again when a rebuild changes that.
+    [[nodiscard]] std::expected<void, std::string> create_tonemap_pipeline();
+    // What features_ and taa_samples_ ask for, except the images of create_targets().
+    [[nodiscard]] std::expected<void, std::string> create_features(const RendererDesc& desc);
     [[nodiscard]] std::expected<void, std::string> create_targets();
     // Draws this frame's particles over `scene` and returns the image with both, or `scene` without any. That is the HDR
     // target: when `scene` is the temporal resolve's output they go on a copy of it, as it is the next frame's history,
@@ -362,6 +377,7 @@ private:
     bool previous_motion_drawn_ = false; // the frame the history was resolved in
     bool motion_recorded_ = false;       // draw_motion_vectors() was called this frame
     std::uint32_t particle_count_ = 0; // draw_particles(), this frame
+    RendererFeatures features_;
     std::uint32_t taa_samples_ = 1;
     float exposure_ = 1.0f;
     bool in_scene_ = false;

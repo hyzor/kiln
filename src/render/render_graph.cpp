@@ -233,6 +233,7 @@ void RenderGraph::bind(ImageId id, const Image& image, const ImageState& state) 
          {.handle = image.handle(),
           .view = image.view(),
           .extent = image.extent(),
+          .format = image.format(),
           .aspect = image.aspect(),
           .mip_levels = image.mip_levels(),
           .array_layers = image.array_layers()},

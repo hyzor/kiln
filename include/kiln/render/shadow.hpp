@@ -46,6 +46,8 @@ public:
     // be sampled, their samplers and the depth-only pipeline.
     [[nodiscard]] static std::expected<ShadowMap, std::string> create(const GpuContext& gpu, PipelineCache& cache,
                                                                     const ShadowMapDesc& desc);
+    // 1x1 maps without a shadow and without the pipeline to draw any: for lit shaders in a program without shadows.
+    [[nodiscard]] static std::expected<ShadowMap, std::string> create_empty(const GpuContext& gpu);
 
     // Adds both maps to `graph`, as create() leaves them: call it once, before the first shadow pass.
     [[nodiscard]] ShadowMapImages add_to(RenderGraph& graph) const noexcept;
@@ -62,6 +64,10 @@ public:
     [[nodiscard]] VkSampler transmittance_sampler() const noexcept { return transmittance_sampler_.handle(); }
 
 private:
+    // The cleared maps and their samplers.
+    [[nodiscard]] static std::expected<ShadowMap, std::string> create_maps(const GpuContext& gpu, std::uint32_t size,
+                                                                         std::uint32_t transmittance_size);
+
     Image image_;
     Sampler sampler_;
     Image transmittance_;
