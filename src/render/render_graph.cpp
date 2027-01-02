@@ -107,6 +107,13 @@ std::optional<VkImageMemoryBarrier2> next_barrier(ImageState& state, ImageUse us
     return barrier;
 }
 
+ImageState state_after(ImageUse use, VkImageAspectFlags aspect) noexcept
+{
+    ImageState state;
+    (void)next_barrier(state, use, Contents::Discard, aspect);
+    return state;
+}
+
 std::expected<PassTimer, std::string> PassTimer::create(const GpuContext& gpu)
 {
     PassTimer timer;

@@ -12,6 +12,7 @@
 #include "kiln/render/gpu_memory.hpp"
 #include "kiln/render/mesh_draw.hpp"
 #include "kiln/render/pipeline.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/scene_color.hpp"
 #include "kiln/render/vulkan.hpp"
 
@@ -49,11 +50,18 @@ struct AmbientOcclusion {
                                                                              VkFormat depth_format);
 };
 
-// Records the three passes outside a rendering pass. `depth` ends in DEPTH_ATTACHMENT_OPTIMAL, its contents free to
-// discard; `images.visibility` in SHADER_READ_ONLY_OPTIMAL for fragment shaders. `materials` tells which draws are
-// transparent. Earlier frames' uses of the images are waited for.
-void record_ambient_occlusion(VkCommandBuffer cmd, const AmbientOcclusion& pass, const AmbientOcclusionImages& images,
-                              const Image& depth, const LitPipelines& materials, const MeshPool& pool,
-                              VkDeviceAddress frame_data, std::span<const MeshDraw> draws) noexcept;
+// What the passes draw into, in a render graph: AmbientOcclusionImages and a depth target of the same extent.
+struct AmbientOcclusionTargets {
+    ImageId half = kNoImage;
+    ImageId visibility = kNoImage;
+    ImageId depth = kNoImage; // old contents discarded; what it holds afterwards is free to discard too
+};
+
+// Records the three passes outside a rendering pass. The scene drawn with the result names `targets.visibility` as
+// ImageUse::Sampled. `materials` tells which draws are transparent.
+void record_ambient_occlusion(VkCommandBuffer cmd, RenderGraph& graph, const AmbientOcclusion& pass,
+                              const AmbientOcclusionTargets& targets, const LitPipelines& materials,
+                              const MeshPool& pool, VkDeviceAddress frame_data,
+                              std::span<const MeshDraw> draws) noexcept;
 
 } // namespace kiln

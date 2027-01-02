@@ -126,8 +126,8 @@ struct AmbientOcclusionInput {
     VkSampler sampler = VK_NULL_HANDLE;
 };
 
-// What transparent materials read of the scene drawn before them: the color copy and the depth copy (both
-// SHADER_READ_ONLY_OPTIMAL; color sampled with `color_sampler`, depth read with texelFetch, so `depth_sampler` must not
+// What transparent materials read of the scene drawn before them: the color copy and the depth copy (both in the layout
+// of ImageUse::Sampled; color sampled with `color_sampler`, depth read with texelFetch, so `depth_sampler` must not
 // filter).
 struct SceneInputs {
     VkImageView color = VK_NULL_HANDLE;
@@ -157,7 +157,7 @@ create_lit_pipelines(const GpuContext& gpu, PipelineCache& cache, VkFormat color
 add_lit_material(const GpuContext& gpu, PipelineCache& cache, LitPipelines& pipelines, const MaterialDesc& desc);
 
 // Records `draws` inside an active rendering pass: binds the pool, pushes the environment's lighting maps and the
-// shadow map (all in SHADER_READ_ONLY_OPTIMAL layout) and, per draw, binds the pipeline of its material matching the
+// shadow map (all in the layout of ImageUse::Sampled) and, per draw, binds the pipeline of its material matching the
 // model's handedness, the push constants (model, material values, `frame_data`) and an indexed draw. Draws with a
 // material index that `pipelines` doesn't have are skipped (and assert in debug builds). Only draws whose material
 // belongs to `pass` are recorded; the transparent pass also pushes `scene` (required for it, ignored

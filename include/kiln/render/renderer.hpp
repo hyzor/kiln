@@ -330,11 +330,15 @@ private:
     AmbientOcclusion occlusion_;
     FrameData frame_data_{}; // this frame's data as set_frame_data() received it (the probe capture's base)
     VkFormat tonemap_format_ = VK_FORMAT_UNDEFINED;
-    // The state of the images below and the passes' barriers and times. The passes up to the scene still place their own
-    // barriers: begin_frame() makes the HDR and depth targets attachments through the graph, and they leave them so.
+    // The state of the shadow maps and the images below, and the passes' barriers and times.
     RenderGraph graph_;
     ImageId hdr_id_ = graph_.add_image("HDR color");
     ImageId depth_id_ = graph_.add_image("depth");
+    ImageId scene_color_id_ = graph_.add_image("scene color copy");
+    ImageId scene_depth_id_ = graph_.add_image("scene depth copy");
+    ImageId occlusion_half_id_ = graph_.add_image("ambient occlusion (half)");
+    ImageId occlusion_id_ = graph_.add_image("ambient occlusion");
+    ShadowMapImages shadow_ids_; // added once shadow_map_ exists
     std::array<ImageId, 2> history_ids_{graph_.add_image("TAA history 0"), graph_.add_image("TAA history 1")};
     std::array<ImageId, 2> motion_ids_{graph_.add_image("TAA motion 0"), graph_.add_image("TAA motion 1")};
     ImageId swapchain_id_ = graph_.add_image("swapchain image"); // bound to each frame's

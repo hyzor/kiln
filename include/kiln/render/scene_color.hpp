@@ -9,6 +9,7 @@
 #include "kiln/render/gpu_memory.hpp"
 #include "kiln/render/mesh_draw.hpp"
 #include "kiln/render/pipeline.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/vulkan.hpp"
 
 #include <expected>
@@ -22,7 +23,9 @@ class GpuContext;
 inline constexpr VkImageUsageFlags kSceneColorTargetUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT; // the HDR color target
 inline constexpr VkImageUsageFlags kSceneDepthTargetUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT; // the depth target
 inline constexpr VkImageUsageFlags kSceneColorCopyUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-inline constexpr VkImageUsageFlags kSceneDepthCopyUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+// The depth copy is never an attachment, but the layout depth is sampled in (ImageUse::Sampled) requires that usage.
+inline constexpr VkImageUsageFlags kSceneDepthCopyUsage =
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 
 // Samplers for SceneInputs: bilinear, clamped color (refracted rays land between texels) and an unfiltered one for
 // depth (read with texelFetch; depth formats needn't support linear filtering).
@@ -40,12 +43,17 @@ struct SceneSamplers {
     }
 };
 
-// Inside a rendering pass begun on `color` (COLOR_ATTACHMENT_OPTIMAL, stored) and `depth` (DEPTH_ATTACHMENT_OPTIMAL,
-// stored): ends the pass, copies `color` into `color_copy` and `depth` into `depth_copy` (same extents and formats;
-// their previous contents may still be sampled by an earlier transparent pass, which the copies wait for), and resumes
-// rendering with color and depth loaded, depth writable again, viewport and scissor covering the target. Afterwards
-// both copies are in SHADER_READ_ONLY_OPTIMAL.
-void record_scene_color_capture(VkCommandBuffer cmd, const Image& color, const Image& depth, const Image& color_copy,
-                                const Image& depth_copy) noexcept;
+// The targets and their copies in a render graph, all of the same extent, each copy in its target's format.
+struct SceneCopyImages {
+    ImageId color = kNoImage;
+    ImageId depth = kNoImage;
+    ImageId color_copy = kNoImage;
+    ImageId depth_copy = kNoImage;
+};
+
+// Inside a rendering pass on `images.color` and `images.depth`, both stored: ends the pass, copies both, and resumes
+// rendering with them loaded, depth writable again, viewport and scissor covering the target. The copies can be sampled
+// in the resumed pass.
+void record_scene_color_capture(VkCommandBuffer cmd, RenderGraph& graph, const SceneCopyImages& images) noexcept;
 
 } // namespace kiln

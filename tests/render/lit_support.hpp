@@ -14,6 +14,7 @@
 #include "kiln/render/pipeline.hpp"
 #include "kiln/render/reflection_probe.hpp"
 #include "kiln/render/scene_color.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/shadow.hpp"
 #include "kiln/render/sky_draw.hpp"
 #include "kiln/render/temporal_resolve.hpp"
@@ -40,6 +41,8 @@ struct LitTestResources {
     PipelineCache cache;
     Environment environment;
     ShadowMap shadow_map; // cleared (no shadows) unless a test draws into it
+    RenderGraph graph;    // the shadow maps, and what a test adds
+    ShadowMapImages shadow_images;
     LitPipelines pipelines;
     MeshRange box;
     std::uint32_t pattern_material = 0; // transparent, with sun_transmittance_test.frag

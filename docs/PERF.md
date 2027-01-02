@@ -14,9 +14,11 @@ only SDL's audio off); the first row is the Release build that was there before 
 | 2027-01-02 | `minimal` | 4,379,976 | 1,335,076 | core and render only; its 20 shaders: 189,756, compressed 34,300 |
 | 2027-01-02 | `minimal`, SDL without render, GPU and camera | 3,741,888 | 1,147,548 | |
 | 2027-01-02 | `minimal`, with the render graph | 3,744,288 | 1,150,060 | step 1, 1.1 and 1.2 |
+| 2027-01-02 | `minimal`, every pass on the render graph | 3,745,056 | 1,150,944 | step 1, 1.3 |
 
 ## GPU time
 
 | Date | What | Machine and settings | Before | After | Notes |
 |---|---|---|---|---|---|
 | 2027-01-02 | The passes after the scene on the render graph | Radeon 780M, RADV 26.3; Taw's `--benchmark`, Release, 1920x1080 | 12.067 ms | 12.077 ms | Mean GPU time of its six views, 4 runs each in the order old, new, new, old, new, old, old, new after one run to warm up. A first try, always old before new, showed +2.2 %: the laptop was still warming up |
+| 2027-01-02 | The passes up to the scene on it too | as above; before: Kiln without the graph | 12.289 ms | 12.308 ms | 2 runs each: old, new, new, old after one to warm up. The transparent pass with its scene copy: 0.751 to 0.770 ms, perhaps because the depth copy now has the attachment usage its layout requires |

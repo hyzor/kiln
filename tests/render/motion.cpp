@@ -127,7 +127,7 @@ void test_motion_vectors(const GpuContext& gpu, Checker& c)
             record_mesh_draws(cmd, r.pipelines, r.pool, r.environment, r.shadow_map, r.frame_data.device_address(),
                               draws);
             vkCmdEndRendering(cmd);
-            graph.bind(depth_id, r.depth, testing::state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
+            graph.bind(depth_id, r.depth, state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
             recorded = record_motion_vectors(cmd, graph, *pipelines, r.pool, motion_id, depth_id,
                                              r.frame_data.device_address(), draws);
             if (!recorded) {

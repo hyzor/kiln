@@ -11,6 +11,8 @@
 #include "kiln/render/vulkan.hpp"
 
 #include <array>
+#include <bit>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -167,8 +169,12 @@ void test_passes(Checker& c)
     RenderGraph graph;
     const ImageId scene = graph.add_image("scene");
     const std::array history{graph.add_image("history 0"), graph.add_image("history 1")};
-    const GraphImage layered{.array_layers = 2};
-    graph.bind(scene, layered, {});
+    // Made-up handles: nothing here is recorded, so Vulkan never sees them.
+    const auto scene_handle = std::bit_cast<VkImage>(std::uintptr_t{0x10});
+    const auto depth_handle = std::bit_cast<VkImage>(std::uintptr_t{0x20});
+    const ImageId depth = graph.add_image("depth");
+    graph.bind(scene, GraphImage{.handle = scene_handle, .array_layers = 2}, {});
+    graph.bind(depth, GraphImage{.handle = depth_handle, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT, .mip_levels = 3}, {});
     graph.bind(history[0], GraphImage{}, {});
     graph.bind(history[1], GraphImage{}, {});
     const auto draw_scene = [&] {
@@ -182,6 +188,14 @@ void test_passes(Checker& c)
     const auto show = [&](ImageId image) {
         return graph.plan_pass("show", std::array{ImageAccess{image, ImageUse::Sampled}});
     };
+    const auto both =
+        graph.plan_pass("targets", std::array{ImageAccess{scene, ImageUse::ColorTarget, Contents::Discard},
+                                              ImageAccess{depth, ImageUse::DepthTarget, Contents::Discard}});
+    c.check(both.size() == 2 && both[0].image == scene_handle && both[1].image == depth_handle &&
+                both[0].subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+                both[1].subresourceRange.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT &&
+                both[1].subresourceRange.levelCount == 3,
+            "each barrier is for its own image, with that image's aspect and mip levels");
     const auto first = draw_scene();
     c.check(first.size() == 1 && first[0].subresourceRange.layerCount == 2,
             "a barrier covers every layer of its image");

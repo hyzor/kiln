@@ -83,14 +83,6 @@ inline void test_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags 
     vkCmdPipelineBarrier2(cmd, &dependency);
 }
 
-// The state of an image last used as `use` by commands outside a RenderGraph, to bind it with.
-[[nodiscard]] inline ImageState state_after(ImageUse use, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) noexcept
-{
-    ImageState state;
-    (void)next_barrier(state, use, Contents::Discard, aspect);
-    return state;
-}
-
 // Records `record(cmd, readback)`, then makes the copy visible to the host, submits, waits and returns the
 // readback buffer's contents (empty on failure).
 template <class Record>
@@ -203,7 +195,16 @@ void record_offscreen_scene_test(VkCommandBuffer cmd, VkBuffer dst, const Image&
 {
     detail::begin_offscreen_rendering(cmd, output, &depth);
     std::forward<DrawOpaque>(draw_opaque)(cmd);
-    record_scene_color_capture(cmd, output, depth, color_copy, depth_copy);
+    RenderGraph graph;
+    const SceneCopyImages images{.color = graph.add_image("test output"),
+                                 .depth = graph.add_image("test depth"),
+                                 .color_copy = graph.add_image("test color copy"),
+                                 .depth_copy = graph.add_image("test depth copy")};
+    graph.bind(images.color, output, state_after(ImageUse::ColorTarget));
+    graph.bind(images.depth, depth, state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
+    graph.bind(images.color_copy, color_copy);
+    graph.bind(images.depth_copy, depth_copy);
+    record_scene_color_capture(cmd, graph, images);
     std::forward<DrawAfterCapture>(draw_after_capture)(cmd);
     detail::end_offscreen_rendering(cmd, dst, output);
 }
