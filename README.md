@@ -4,11 +4,10 @@
 
 # Kiln
 
-A small game and rendering engine in C++23 on Vulkan 1.3, for Linux and Windows.
+A small engine for games and visual demos, in C++23 on Vulkan 1.3, for Linux and Windows.
 
-> **Developed in [hyzor/taw](https://github.com/hyzor/taw/tree/main/kiln),** next to Taw, the first game made with it. The
-> repository [hyzor/kiln](https://github.com/hyzor/kiln) is a copy, updated after each merge there. Please send changes and
-> issues to hyzor/taw.
+Kiln grows with visual demos made in this repository ([plan](docs/PLAN.md)). The first game on it is [Taw](https://github.com/hyzor/taw), where it was
+developed until January 2027.
 
 **Status:** early. There are no releases, and the API changes without notice: pin a commit.
 
@@ -37,7 +36,7 @@ ctest --preset debug                 # the self tests and a short run of the exa
 ## Making a game with it
 
 Start from [`examples/falling_boxes`](examples/falling_boxes/main.cpp): a window, physics, a lit scene and some text in one
-file. With Kiln in a folder `kiln/` of your project:
+file. With Kiln in a folder `kiln/` of your project, for example as a git submodule:
 
 ```cmake
 cmake_minimum_required(VERSION 4.0)
@@ -72,8 +71,13 @@ copy a font there.
 `kiln_add_shaders()` ([`cmake/KilnShaders.cmake`](cmake/KilnShaders.cmake)) compiles your own GLSL, and
 `kiln_add_run_test()` ([`cmake/KilnTesting.cmake`](cmake/KilnTesting.cmake)) checks a run for errors and leaks.
 
-Comments that cite HANDBOOK entries (A-048, F-052) mean
-[Taw's handbook](https://github.com/hyzor/taw/blob/main/docs/HANDBOOK.md), where decisions and findings are recorded.
+Decisions and findings are in the [handbook](docs/HANDBOOK.md). Comments that cite entries like A-048 or F-052 mean
+[Taw's](https://github.com/hyzor/taw/blob/main/docs/HANDBOOK.md), from before Kiln had its own.
+
+## Working on Kiln
+
+[AGENTS.md](AGENTS.md) has the rules, for people and agents alike. `tools/verify.sh` (Windows: `tools\verify.ps1`) runs the builds, clang-tidy and the tests; AGENTS.md
+lists what else a change needs.
 
 ## Licence
 

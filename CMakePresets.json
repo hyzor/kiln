@@ -74,6 +74,17 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
     },
     {
+      "name": "windows-minimal",
+      "displayName": "Windows Release with core and render only",
+      "inherits": "windows-release",
+      "cacheVariables": {
+        "KILN_PHYSICS": "OFF",
+        "KILN_AUDIO": "OFF",
+        "KILN_UI": "OFF",
+        "KILN_DEBUG_UI": "OFF"
+      }
+    },
+    {
       "name": "windows-profile",
       "displayName": "Windows Profile (release + Tracy)",
       "inherits": ["base", "windows-clangcl"],
@@ -90,6 +101,7 @@
     { "name": "minimal", "configurePreset": "minimal" },
     { "name": "windows-debug", "configurePreset": "windows-debug" },
     { "name": "windows-release", "configurePreset": "windows-release" },
+    { "name": "windows-minimal", "configurePreset": "windows-minimal" },
     { "name": "windows-profile", "configurePreset": "windows-profile" }
   ],
   "testPresets": [
@@ -99,6 +111,7 @@
     { "name": "minimal", "configurePreset": "minimal" },
     { "name": "windows-debug", "configurePreset": "windows-debug" },
     { "name": "windows-release", "configurePreset": "windows-release" },
+    { "name": "windows-minimal", "configurePreset": "windows-minimal" },
     { "name": "windows-profile", "configurePreset": "windows-profile" }
   ],
   "workflowPresets": [
@@ -142,6 +155,13 @@
       "steps": [
         { "type": "configure", "name": "windows-release" },
         { "type": "build", "name": "windows-release" }
+      ]
+    },
+    {
+      "name": "windows-minimal",
+      "steps": [
+        { "type": "configure", "name": "windows-minimal" },
+        { "type": "build", "name": "windows-minimal" }
       ]
     },
     {

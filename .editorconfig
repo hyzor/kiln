@@ -1,0 +1,28 @@
+# Editor settings matching AGENTS.md style.
+root = true
+
+# BEGIN SHARED: editorconfig-core source=DevNotes/_shared/scaffolding/editorconfig-core.ini
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+# END SHARED: editorconfig-core
+
+[*]
+end_of_line = lf
+charset = utf-8
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.md]
+# Trailing spaces can be meaningful in Markdown (hard line breaks).
+trim_trailing_whitespace = false
+
+[*.{yml,yaml,json}]
+indent_size = 2
+
+[Makefile]
+indent_style = tab
