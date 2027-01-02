@@ -38,23 +38,6 @@ constexpr float kMotionDepthBias = 1.0f;
 // resolve samples it (HANDBOOK F-051).
 constexpr VkClearColorValue kMotionClear{.float32 = {0.0f, 0.0f, 0.0f, 0.0f}};
 
-VkImageMemoryBarrier2 image_barrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to,
-                                    VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-                                    VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) noexcept
-{
-    return {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = src_stage,
-            .srcAccessMask = src_access,
-            .dstStageMask = dst_stage,
-            .dstAccessMask = dst_access,
-            .oldLayout = from,
-            .newLayout = to,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = {.aspectMask = aspect, .levelCount = 1, .layerCount = 1}};
-}
-
 } // namespace
 
 std::expected<MotionVectorPipelines, std::string> MotionVectorPipelines::create(const GpuContext& gpu,
@@ -104,45 +87,30 @@ bool has_dynamic_draws(std::span<const MeshDraw> draws) noexcept
     return false;
 }
 
-bool record_motion_vectors(VkCommandBuffer cmd, const MotionVectorPipelines& pipelines, const MeshPool& pool,
-                           const Image& motion, const Image& depth, VkDeviceAddress frame_data,
+bool record_motion_vectors(VkCommandBuffer cmd, RenderGraph& graph, const MotionVectorPipelines& pipelines,
+                           const MeshPool& pool, ImageId motion, ImageId depth, VkDeviceAddress frame_data,
                            std::span<const MeshDraw> draws) noexcept
 {
     if (!has_dynamic_draws(draws)) {
         return false;
     }
-    const VkExtent2D extent = motion.extent();
-    KILN_ASSERT(depth.extent().width == extent.width && depth.extent().height == extent.height,
+    graph.begin_pass(cmd, "motion vectors",
+                     std::array{ImageAccess{motion, ImageUse::ColorTarget, Contents::Discard},
+                                ImageAccess{depth, ImageUse::DepthTarget}});
+    const GraphImage& target = graph.image(motion);
+    const GraphImage& scene_depth = graph.image(depth);
+    const VkExtent2D extent = target.extent;
+    KILN_ASSERT(scene_depth.extent.width == extent.width && scene_depth.extent.height == extent.height,
                 "the motion image and the depth must have the same extent");
-    // Motion: earlier fragment reads (the resolve two frames ago, the previous frame's resolve reading it as
-    // the previous motion) → attachment writes, contents discarded (cleared). Depth: the scene's writes → this
-    // pass's tests and writes.
-    const std::array to_attachments{
-        image_barrier(motion.handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
-        image_barrier(depth.handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
-    };
-    const VkDependencyInfo to_attachments_dependency{
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = static_cast<std::uint32_t>(to_attachments.size()),
-        .pImageMemoryBarriers = to_attachments.data()};
-    vkCmdPipelineBarrier2(cmd, &to_attachments_dependency);
 
     const VkRenderingAttachmentInfo color{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                                          .imageView = motion.view(),
+                                          .imageView = target.view,
                                           .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                           .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
                                           .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                                           .clearValue = {.color = kMotionClear}};
     const VkRenderingAttachmentInfo depth_attachment{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                                                     .imageView = depth.view(),
+                                                     .imageView = scene_depth.view,
                                                      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                                                      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
                                                      .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
@@ -183,17 +151,6 @@ bool record_motion_vectors(VkCommandBuffer cmd, const MotionVectorPipelines& pip
         vkCmdDrawIndexed(cmd, draw.mesh.index_count, 1, draw.mesh.first_index, draw.mesh.vertex_offset, 0);
     }
     vkCmdEndRendering(cmd);
-
-    // The resolve reads the motion in its fragment shader (this frame, and the next as the previous motion).
-    const VkImageMemoryBarrier2 to_read = image_barrier(
-        motion.handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    const VkDependencyInfo to_read_dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                                              .imageMemoryBarrierCount = 1,
-                                              .pImageMemoryBarriers = &to_read};
-    vkCmdPipelineBarrier2(cmd, &to_read_dependency);
     return true;
 }
 

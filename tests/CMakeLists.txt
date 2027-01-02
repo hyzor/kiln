@@ -10,6 +10,7 @@ add_executable(kiln-tests
     render/core.cpp
     render/environment.cpp
     render/gpu.cpp
+    render/graph.cpp
     render/lit_support.cpp
     render/materials.cpp
     render/meshes.cpp

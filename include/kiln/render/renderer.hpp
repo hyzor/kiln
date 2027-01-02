@@ -46,6 +46,7 @@
 #include "kiln/render/particles.hpp"
 #include "kiln/render/pipeline.hpp"
 #include "kiln/render/reflection_probe.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/scene_color.hpp"
 #include "kiln/render/shadow.hpp"
 #include "kiln/render/sky_draw.hpp"
@@ -271,9 +272,8 @@ private:
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence in_flight = VK_NULL_HANDLE;           // signalled when the GPU finished this slot's last submit
         VkSemaphore image_acquired = VK_NULL_HANDLE;  // signalled when the acquired image is ready
-        VkQueryPool timestamps = VK_NULL_HANDLE;      // kTimestampCount queries: frame start, after each pass
-        bool timestamps_written = false;
-        std::uint64_t tag = 0;                        // begin_frame()'s tag, for the timestamps and the capture
+        PassTimer timer;
+        std::uint64_t tag = 0;                        // begin_frame()'s tag, for the GPU times and the capture
         Buffer frame_data;                            // FrameData, mapped; written only after in_flight signals
         Buffer particles;                             // kMaxParticleSprites ParticleSprites, mapped, likewise
         Buffer capture;                               // request_capture()'s copy of this slot's frame, if any
@@ -293,23 +293,22 @@ private:
     [[nodiscard]] std::expected<void, std::string> create_sky_pipeline();
     [[nodiscard]] std::expected<void, std::string> create_lit_pipeline();
     [[nodiscard]] std::expected<void, std::string> create_targets();
-    void write_timestamp(VkCommandBuffer cmd, std::uint32_t query) noexcept;
-    // Draws this frame's particles into the HDR target and returns it. With `resolved` (the temporal resolve's output),
-    // onto a copy of that: it is the next frame's history, where they would leave trails.
-    const Image& record_particle_pass(const Frame& frame, const Image* resolved) noexcept;
-    // Tonemaps `source` (COLOR_ATTACHMENT_OPTIMAL, written by the scene or the resolve) into the swapchain image.
-    void record_tonemap(const Frame& frame, const Image& source) noexcept;
+    // Draws this frame's particles over `scene` and returns the image with both, or `scene` without any. That is the HDR
+    // target: when `scene` is the temporal resolve's output they go on a copy of it, as it is the next frame's history,
+    // where they would leave trails.
+    [[nodiscard]] ImageId record_particle_pass(const Frame& frame, ImageId scene) noexcept;
+    // Tonemaps `source` (the scene or the resolve's output) into the swapchain image.
+    void record_tonemap(const Frame& frame, ImageId source) noexcept;
     // Draws `overlays` over the tonemapped swapchain image (end_frame()), timed as the "overlay" pass.
     void record_overlays(const Frame& frame, std::span<const OverlayDraw> overlays) noexcept;
     [[nodiscard]] std::expected<void, std::string> create_present_semaphores();
     void destroy_present_semaphores() noexcept;
-    void read_timestamps(FrameSlot& slot) noexcept;
+    void read_gpu_times(FrameSlot& slot) noexcept;
     void read_capture(FrameSlot& slot);
     // Creates the slot's capture buffer if a capture was requested; false if not, or if that failed (logged).
     [[nodiscard]] bool create_capture_buffer(const Frame& frame, FrameSlot& slot);
-    // Copies the swapchain image (COLOR_ATTACHMENT_OPTIMAL) into the slot's capture buffer and leaves it for the overlays
-    // (BeforeOverlays) or for presentation (Final).
-    void record_capture(const Frame& frame, const FrameSlot& slot, CaptureStage stage) noexcept;
+    // Copies the swapchain image as it is now into the slot's capture buffer.
+    void record_capture(const Frame& frame, const FrameSlot& slot) noexcept;
     void fail(std::string_view what, VkResult result) noexcept;
     bool recreate_swapchain();
 
@@ -331,7 +330,15 @@ private:
     AmbientOcclusion occlusion_;
     FrameData frame_data_{}; // this frame's data as set_frame_data() received it (the probe capture's base)
     VkFormat tonemap_format_ = VK_FORMAT_UNDEFINED;
-    // One of each for all frames in flight: frames are serialized on the queue by the barriers in begin_frame().
+    // The state of the images below and the passes' barriers and times. The passes up to the scene still place their own
+    // barriers: begin_frame() makes the HDR and depth targets attachments through the graph, and they leave them so.
+    RenderGraph graph_;
+    ImageId hdr_id_ = graph_.add_image("HDR color");
+    ImageId depth_id_ = graph_.add_image("depth");
+    std::array<ImageId, 2> history_ids_{graph_.add_image("TAA history 0"), graph_.add_image("TAA history 1")};
+    std::array<ImageId, 2> motion_ids_{graph_.add_image("TAA motion 0"), graph_.add_image("TAA motion 1")};
+    ImageId swapchain_id_ = graph_.add_image("swapchain image"); // bound to each frame's
+    // One of each for all frames in flight: the graph's barriers make a frame wait for the previous one's use.
     Image hdr_;
     Image depth_;
     Image scene_color_; // copy of hdr_ for transparent materials (capture_scene_color())
@@ -372,8 +379,6 @@ private:
     CaptureStage capture_stage_ = CaptureStage::Final;
     bool capture_work_ = false; // take_capture_work()
     std::optional<CapturedImage> capture_;
-    double timestamp_period_ns_ = 0.0;
-    std::uint64_t timestamp_mask_ = 0;
 };
 
 } // namespace kiln

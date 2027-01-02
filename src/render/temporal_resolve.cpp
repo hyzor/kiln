@@ -21,23 +21,6 @@ constexpr std::uint32_t kMotionBefore = 2;
 constexpr std::uint32_t kResolveBindings = 5;
 static_assert(sizeof(ResolvePush) == 16, "ResolvePush must match taa_resolve.frag's push constants");
 
-VkImageMemoryBarrier2 image_barrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to,
-                                    VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-                                    VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) noexcept
-{
-    return {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = src_stage,
-            .srcAccessMask = src_access,
-            .dstStageMask = dst_stage,
-            .dstAccessMask = dst_access,
-            .oldLayout = from,
-            .newLayout = to,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = {.aspectMask = aspect, .levelCount = 1, .layerCount = 1}};
-}
-
 } // namespace
 
 std::expected<TemporalResolve, std::string> TemporalResolve::create(const GpuContext& gpu, PipelineCache& cache,
@@ -83,46 +66,34 @@ std::expected<TemporalResolve, std::string> TemporalResolve::create(const GpuCon
                            .samplers = std::move(*samplers)};
 }
 
-void record_temporal_resolve(VkCommandBuffer cmd, const TemporalResolve& resolve, const Image& color,
-                             const Image& depth, const Image& history, const Image& output,
-                             VkDeviceAddress frame_data, float history_weight, const Image* motion,
-                             const Image* previous_motion) noexcept
+void record_temporal_resolve(VkCommandBuffer cmd, RenderGraph& graph, const TemporalResolve& resolve,
+                             const TemporalResolveImages& images, VkDeviceAddress frame_data,
+                             float history_weight) noexcept
 {
-    const VkExtent2D extent = output.extent();
-    KILN_ASSERT(color.extent().width == extent.width && color.extent().height == extent.height &&
-                    depth.extent().width == extent.width && depth.extent().height == extent.height &&
-                    history.extent().width == extent.width && history.extent().height == extent.height,
-                "the resolve's images must have the same extent");
-    KILN_ASSERT((motion == nullptr ||
-                 (motion->extent().width == extent.width && motion->extent().height == extent.height)) &&
-                    (previous_motion == nullptr || (previous_motion->extent().width == extent.width &&
-                                                    previous_motion->extent().height == extent.height)),
-                "the motion images must have the resolve's extent");
-    // Color and depth: the scene's writes → this pass's fragment reads. Output: earlier fragment reads of it
-    // (the tonemap two frames ago, the previous resolve's history input) → attachment writes; its contents are
-    // discarded (the fullscreen triangle covers every pixel).
-    const std::array barriers{
-        image_barrier(color.handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
-        image_barrier(depth.handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
-        image_barrier(output.handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
+    graph.begin_pass(cmd, "temporal resolve",
+                     std::array{
+                         ImageAccess{images.color, ImageUse::Sampled},
+                         ImageAccess{images.depth, ImageUse::Sampled},
+                         ImageAccess{images.history, ImageUse::Sampled},
+                         ImageAccess{images.motion, ImageUse::Sampled},
+                         ImageAccess{images.previous_motion, ImageUse::Sampled},
+                         ImageAccess{images.output, ImageUse::ColorTarget, Contents::Discard},
+                     });
+    const GraphImage& color = graph.image(images.color);
+    const GraphImage& output = graph.image(images.output);
+    const VkExtent2D extent = output.extent;
+    // A missing image's binding gets `color` instead: valid and readable, and never read, as its flag or weight is 0.
+    const auto input = [&](ImageId id) {
+        const GraphImage& image = id == kNoImage ? color : graph.image(id);
+        KILN_ASSERT(image.extent.width == extent.width && image.extent.height == extent.height,
+                    "the resolve's images must have the same extent");
+        return VkDescriptorImageInfo{.sampler = resolve.samplers.depth.handle(), // unfiltered, clamped
+                                     .imageView = image.view,
+                                     .imageLayout = image_layout(ImageUse::Sampled, image.aspect)};
     };
-    const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                                      .imageMemoryBarrierCount = static_cast<std::uint32_t>(barriers.size()),
-                                      .pImageMemoryBarriers = barriers.data()};
-    vkCmdPipelineBarrier2(cmd, &dependency);
 
     const VkRenderingAttachmentInfo attachment{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                                               .imageView = output.view(),
+                                               .imageView = output.view,
                                                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                                .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                                .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
@@ -140,41 +111,24 @@ void record_temporal_resolve(VkCommandBuffer cmd, const TemporalResolve& resolve
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, resolve.pipeline.handle());
 
-    const bool history_valid = history_weight > 0.0f;
-    const std::array images{
-        VkDescriptorImageInfo{.sampler = resolve.samplers.depth.handle(),
-                              .imageView = color.view(),
-                              .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        VkDescriptorImageInfo{.sampler = resolve.samplers.depth.handle(),
-                              .imageView = depth.view(),
-                              .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
-        // Without history the shader doesn't read binding 2; `color` keeps the descriptor valid and readable.
-        VkDescriptorImageInfo{.sampler = resolve.samplers.color.handle(),
-                              .imageView = history_valid ? history.view() : color.view(),
-                              .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        // Unfiltered and clamped (texelFetch, and textureGather of the history footprint). A frame without motion
-        // vectors binds `color` instead (valid, readable, never read: its flag is clear).
-        VkDescriptorImageInfo{.sampler = resolve.samplers.depth.handle(),
-                              .imageView = motion != nullptr ? motion->view() : color.view(),
-                              .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        VkDescriptorImageInfo{.sampler = resolve.samplers.depth.handle(),
-                              .imageView = previous_motion != nullptr ? previous_motion->view() : color.view(),
-                              .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-    };
+    std::array inputs{input(images.color), input(images.depth), input(images.history), input(images.motion),
+                      input(images.previous_motion)};
+    static_assert(inputs.size() == kResolveBindings);
+    inputs[2].sampler = resolve.samplers.color.handle(); // the history is filtered
     std::array<VkWriteDescriptorSet, kResolveBindings> writes{};
     for (std::uint32_t i = 0; i < writes.size(); ++i) {
         writes[i] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                      .dstBinding = i,
                      .descriptorCount = 1,
                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                     .pImageInfo = &images[i]};
+                     .pImageInfo = &inputs[i]};
     }
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, resolve.pipeline.layout(), 0,
                               static_cast<std::uint32_t>(writes.size()), writes.data());
     const ResolvePush push{.frame_data = frame_data,
-                           .history_weight = history_valid ? history_weight : 0.0f,
-                           .flags = (motion != nullptr ? kMotionNow : 0u) |
-                                    (previous_motion != nullptr ? kMotionBefore : 0u)};
+                           .history_weight = images.history != kNoImage ? history_weight : 0.0f,
+                           .flags = (images.motion != kNoImage ? kMotionNow : 0u) |
+                                    (images.previous_motion != kNoImage ? kMotionBefore : 0u)};
     vkCmdPushConstants(cmd, resolve.pipeline.layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                        sizeof(push), &push);
     vkCmdDraw(cmd, 3, 1, 0, 0);

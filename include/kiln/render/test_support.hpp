@@ -6,6 +6,7 @@
 
 #include "kiln/core/log.hpp"
 #include "kiln/render/gpu_memory.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/scene_color.hpp"
 #include "kiln/render/upload.hpp"
 #include "kiln/render/vulkan.hpp"
@@ -80,6 +81,14 @@ inline void test_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags 
                                       .imageMemoryBarrierCount = 1,
                                       .pImageMemoryBarriers = &image_barrier};
     vkCmdPipelineBarrier2(cmd, &dependency);
+}
+
+// The state of an image last used as `use` by commands outside a RenderGraph, to bind it with.
+[[nodiscard]] inline ImageState state_after(ImageUse use, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) noexcept
+{
+    ImageState state;
+    (void)next_barrier(state, use, Contents::Discard, aspect);
+    return state;
 }
 
 // Records `record(cmd, readback)`, then makes the copy visible to the host, submits, waits and returns the

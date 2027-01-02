@@ -23,6 +23,7 @@
 #include "kiln/render/mesh.hpp"
 #include "kiln/render/mesh_draw.hpp"
 #include "kiln/render/pipeline.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/vulkan.hpp"
 
 #include <cstdint>
@@ -62,14 +63,11 @@ struct MotionVectorPipelines {
 // True when `draws` holds a dynamic draw the pass would record (non-singular model).
 [[nodiscard]] bool has_dynamic_draws(std::span<const MeshDraw> draws) noexcept;
 
-// Records the pass outside a rendering pass, right after the scene pass ended, when has_dynamic_draws(): `motion`
-// (contents discarded; earlier fragment reads of it are waited for) is cleared to 0 (no object) and every
-// dynamic draw is drawn into it, depth-tested against and writing `depth` (DEPTH_ATTACHMENT_OPTIMAL, the scene's
-// writes; it stays in that layout). Afterwards `motion` is SHADER_READ_ONLY_OPTIMAL, visible to fragment reads.
-// Both have the same extent. `frame_data` is the frame's FrameData address. Records nothing and returns false
-// without dynamic draws.
-bool record_motion_vectors(VkCommandBuffer cmd, const MotionVectorPipelines& pipelines, const MeshPool& pool,
-                           const Image& motion, const Image& depth, VkDeviceAddress frame_data,
+// Records the pass outside a rendering pass, after the scene, when has_dynamic_draws(): `motion` is cleared to 0 (no
+// object) and every dynamic draw is drawn into it, depth-tested against and writing `depth`, the scene's. Both have the
+// same extent. `frame_data` is the frame's FrameData address. Records nothing and returns false without dynamic draws.
+bool record_motion_vectors(VkCommandBuffer cmd, RenderGraph& graph, const MotionVectorPipelines& pipelines,
+                           const MeshPool& pool, ImageId motion, ImageId depth, VkDeviceAddress frame_data,
                            std::span<const MeshDraw> draws) noexcept;
 
 } // namespace kiln
