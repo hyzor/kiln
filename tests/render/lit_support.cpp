@@ -93,6 +93,8 @@ std::optional<LitTestResources> create_lit_test_resources(const GpuContext& gpu,
     if (!c.expect(uploaded, "box uploaded")) {
         return std::nullopt;
     }
+    RenderGraph graph;
+    const ShadowMapImages shadow_images = shadow_map->add_to(graph);
     return LitTestResources{.pool = std::move(*pool),
                             .frame_data = std::move(*frame_data),
                             .output = std::move(*output),
@@ -100,6 +102,8 @@ std::optional<LitTestResources> create_lit_test_resources(const GpuContext& gpu,
                             .cache = std::move(*cache),
                             .environment = std::move(*environment),
                             .shadow_map = std::move(*shadow_map),
+                            .graph = graph,
+                            .shadow_images = shadow_images,
                             .pipelines = std::move(*pipelines),
                             .box = *box,
                             .pattern_material = *pattern_material};
@@ -134,8 +138,12 @@ std::vector<glm::vec4> render_lit_box_pixels(const GpuContext& gpu, Checker& c, 
     };
     const auto record = [&](VkCommandBuffer cmd, VkBuffer dst) {
         if (shadows) {
-            record_shadow_pass(cmd, r.shadow_map, r.pipelines, r.pool, r.frame_data.device_address(), draws);
+            record_shadow_pass(cmd, r.graph, r.shadow_map, r.shadow_images, r.pipelines, r.pool,
+                               r.frame_data.device_address(), draws);
         }
+        r.graph.begin_pass(cmd, "lit boxes",
+                           std::array{ImageAccess{r.shadow_images.map, ImageUse::Sampled},
+                                      ImageAccess{r.shadow_images.transmittance, ImageUse::Sampled}});
         record_offscreen_test(cmd, dst, r.output, &r.depth, draw);
     };
     const std::vector<std::byte> result = read_back(gpu, c, pixel_count * sizeof(glm::vec4), record);

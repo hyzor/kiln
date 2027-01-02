@@ -3,6 +3,7 @@
 #include "kiln/core/assert.hpp"
 #include "kiln/core/log.hpp"
 #include "kiln/render/gpu_context.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/sky_draw.hpp"
 #include "kiln/render/upload.hpp"
 
@@ -285,7 +286,7 @@ std::expected<ReflectionProbe, std::string> ReflectionProbe::create(const GpuCon
     vkCmdClearDepthStencilImage(cmd, probe.dummy_depth_.handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far, 1,
                                 &depth_range);
     barrier(cmd, probe.dummy_depth_.handle(), {.from = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                               .to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                               .to = image_layout(ImageUse::Sampled, VK_IMAGE_ASPECT_DEPTH_BIT),
                                                .src_stage = VK_PIPELINE_STAGE_2_CLEAR_BIT,
                                                .src_access = VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                                .dst_stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,

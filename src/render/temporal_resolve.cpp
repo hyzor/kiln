@@ -70,6 +70,8 @@ void record_temporal_resolve(VkCommandBuffer cmd, RenderGraph& graph, const Temp
                              const TemporalResolveImages& images, VkDeviceAddress frame_data,
                              float history_weight) noexcept
 {
+    KILN_ASSERT(images.color != kNoImage && images.depth != kNoImage && images.output != kNoImage,
+                "the resolve needs the scene, its depth and an output");
     graph.begin_pass(cmd, "temporal resolve",
                      std::array{
                          ImageAccess{images.color, ImageUse::Sampled},

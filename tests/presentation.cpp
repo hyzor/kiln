@@ -16,6 +16,8 @@
 #include "kiln/render/upload.hpp"
 #include "kiln/render/vulkan.hpp"
 
+#include <glm/ext/matrix_transform.hpp>
+#include <glm/mat4x4.hpp>
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
@@ -97,7 +99,8 @@ constexpr std::uint32_t kWithSceneCopy = 4;
 constexpr std::uint32_t kWithMotion = 8;
 constexpr std::uint32_t kWithParticles = 16;
 constexpr std::uint32_t kWithOverlay = 32;
-constexpr std::uint32_t kCombinations = 64;
+constexpr std::uint32_t kWithReflections = 64;
+constexpr std::uint32_t kCombinations = 128;
 
 // An overlay that fills the image with pure red.
 void fill_red(void* user, VkCommandBuffer cmd) noexcept
@@ -134,7 +137,17 @@ void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_s
     if (!c.expect(mesh, "box mesh added") || !c.expect(uploaded, "box mesh uploaded")) {
         return;
     }
-    const std::array draws{MeshDraw{.mesh = *mesh, .dynamic = true}};
+    // Reads both scene copies, so it is drawn only after them.
+    auto transparent = renderer.add_material({.fragment_shader = "scene_copy_test.frag",
+                                              .debug_name = "self-test transparent",
+                                              .pass = MaterialPass::Transparent});
+    if (!c.expect(transparent, "transparent material added")) {
+        return;
+    }
+    const std::array draws{MeshDraw{.mesh = *mesh, .dynamic = true},
+                           MeshDraw{.model = glm::translate(glm::mat4{1.0f}, glm::vec3{0.0f, 0.0f, 2.0f}),
+                                    .mesh = *mesh,
+                                    .material = *transparent}};
     const std::array particles{ParticleSprite{.position = {0.0f, 2.0f, 0.0f}, .size = 0.2f, .color = glm::vec4{1.0f}}};
     const Camera camera{.position = {0.0f, 0.0f, 5.0f}};
 
@@ -143,6 +156,7 @@ void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_s
     std::uint32_t wrong_captures = 0;
     std::uint32_t timed = 0;
     std::uint32_t wrong_times = 0;
+    std::uint32_t reflections = 0;
     const bool can_capture = renderer.request_capture();
     const auto before_overlays = [](std::uint32_t combination) { return combination % 2 == 1; };
     const auto collect = [&] {
@@ -155,9 +169,9 @@ void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_s
             const auto has = [&](std::uint32_t pass) { return (times->tag & pass) != 0; };
             const auto zero = [&](std::size_t pass) { return times->passes[pass] == 0.0; };
             ++timed;
-            const bool wrong = (!has(kWithShadows) && !zero(0)) || !zero(1) || (!has(kWithOcclusion) && !zero(2)) ||
-                               (!has(kWithSceneCopy) && !zero(4)) || (!has(kWithParticles) && !zero(5)) ||
-                               (!has(kWithOverlay) && !zero(7));
+            const bool wrong = (!has(kWithShadows) && !zero(0)) || (!has(kWithReflections) && !zero(1)) ||
+                               (!has(kWithOcclusion) && !zero(2)) || (!has(kWithSceneCopy) && !zero(4)) ||
+                               (!has(kWithParticles) && !zero(5)) || (!has(kWithOverlay) && !zero(7));
             wrong_times += wrong ? 1u : 0u;
         }
     };
@@ -178,6 +192,9 @@ void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_s
         if (with(kWithShadows)) {
             renderer.draw_shadows(*frame, draws);
         }
+        if (with(kWithReflections)) {
+            reflections += renderer.capture_reflection_probe(*frame, draws, glm::vec3{0.0f, 3.0f, 0.0f}) ? 1u : 0u;
+        }
         if (with(kWithOcclusion)) {
             renderer.draw_ambient_occlusion(*frame, draws);
         }
@@ -185,6 +202,7 @@ void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_s
         renderer.draw_meshes(*frame, draws);
         if (with(kWithSceneCopy)) {
             renderer.capture_scene_color(*frame);
+            renderer.draw_meshes(*frame, draws);
         }
         renderer.end_scene(*frame);
         if (with(kWithMotion)) {
@@ -203,6 +221,7 @@ void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_s
     }
     c.check(drawn == kCombinations, std::format("{} of {} combinations of passes drawn, {} TAA sample(s)", drawn,
                                                 kCombinations, taa_samples));
+    c.check(reflections == kCombinations / 2, std::format("{} reflection captures recorded", reflections));
     c.check(!can_capture || (captures + Renderer::kFramesInFlight >= kCombinations && wrong_captures == 0),
             std::format("{} screenshots show the overlay only when taken after it ({} wrong)", captures, wrong_captures));
     c.check(gpu.timestamp_valid_bits() == 0 || (timed > 0 && wrong_times == 0),

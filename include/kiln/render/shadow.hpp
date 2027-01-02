@@ -11,6 +11,7 @@
 #include "kiln/render/gpu_memory.hpp"
 #include "kiln/render/mesh_draw.hpp"
 #include "kiln/render/pipeline.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/vulkan.hpp"
 
 #include <cstdint>
@@ -28,6 +29,12 @@ struct ShadowMapDesc {
     std::uint32_t transmittance_size = 0; // sun transmittance map texels per side; 0: half of `size`
 };
 
+// The maps in a render graph (ShadowMap::add_to()).
+struct ShadowMapImages {
+    ImageId map = kNoImage;
+    ImageId transmittance = kNoImage;
+};
+
 class ShadowMap {
 public:
     static constexpr VkFormat kFormat = VK_FORMAT_D32_SFLOAT;
@@ -35,10 +42,13 @@ public:
     static constexpr std::uint32_t kViewMask = 0b11; // both, for the pass and its pipeline
     static constexpr VkFormat kTransmittanceFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
-    // Creates the map cleared to 0 (nothing casts a shadow) and the transmittance map cleared to white, both in
-    // SHADER_READ_ONLY_OPTIMAL layout, their samplers and the depth-only pipeline.
+    // Creates the map cleared to 0 (nothing casts a shadow) and the transmittance map cleared to white, both ready to
+    // be sampled, their samplers and the depth-only pipeline.
     [[nodiscard]] static std::expected<ShadowMap, std::string> create(const GpuContext& gpu, PipelineCache& cache,
                                                                     const ShadowMapDesc& desc);
+
+    // Adds both maps to `graph`, as create() leaves them: call it once, before the first shadow pass.
+    [[nodiscard]] ShadowMapImages add_to(RenderGraph& graph) const noexcept;
 
     // Two layers (kLayers). Usage DEPTH_STENCIL_ATTACHMENT | SAMPLED | TRANSFER_SRC (the self tests read it back).
     [[nodiscard]] const Image& image() const noexcept { return image_; }
@@ -59,12 +69,13 @@ private:
     GraphicsPipeline pipeline_;
 };
 
-// Records the shadow pass outside any rendering pass: waits for earlier fragment shader reads of the maps (frames
-// in flight share them), clears the shadow map to 0 and draws `draws` from the sun (the frame data's
-// sun_view_projection and, in layer 1, sun_near_view_projection), then clears the transmittance map to white and
-// draws into it the draws that don't cast a shadow and whose material (in `materials`) has a sun transmittance shader, and leaves both in
-// SHADER_READ_ONLY_OPTIMAL for fragment shaders.
-void record_shadow_pass(VkCommandBuffer cmd, const ShadowMap& shadow_map, const LitPipelines& materials,
-                        const MeshPool& pool, VkDeviceAddress frame_data, std::span<const MeshDraw> draws) noexcept;
+// Records the shadow pass outside any rendering pass: clears the shadow map to 0 and draws `draws` from the sun (the
+// frame data's sun_view_projection and, in layer 1, sun_near_view_projection), then clears the transmittance map to
+// white and draws into it the draws that don't cast a shadow and whose material (in `materials`) has a sun
+// transmittance shader.
+// A pass that draws with the maps afterwards names both as ImageUse::Sampled. `images` are `shadow_map`'s in `graph`.
+void record_shadow_pass(VkCommandBuffer cmd, RenderGraph& graph, const ShadowMap& shadow_map,
+                        const ShadowMapImages& images, const LitPipelines& materials, const MeshPool& pool,
+                        VkDeviceAddress frame_data, std::span<const MeshDraw> draws) noexcept;
 
 } // namespace kiln

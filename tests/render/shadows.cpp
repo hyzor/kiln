@@ -91,6 +91,12 @@ void test_ambient_occlusion(const GpuContext& gpu, Checker& c)
                  .color = glm::vec4{0.5f, 0.5f, 0.5f, 1.0f},
                  .roughness = 1.0f},
     };
+    const AmbientOcclusionTargets targets{.half = r.graph.add_image("occlusion (half)"),
+                                          .visibility = r.graph.add_image("occlusion"),
+                                          .depth = r.graph.add_image("occlusion depth")};
+    r.graph.bind(targets.half, images->half);
+    r.graph.bind(targets.visibility, images->visibility);
+    r.graph.bind(targets.depth, *depth);
     const AmbientOcclusionInput input{.visibility = images->visibility.view(), .sampler = pass->samplers.depth.handle()};
     glm::mat4 view_projection{1.0f};
     const auto render = [&](float sun_strength, bool enabled) {
@@ -105,13 +111,10 @@ void test_ambient_occlusion(const GpuContext& gpu, Checker& c)
         }
         const std::vector<std::byte> bytes =
             read_back(gpu, c, kPixels * sizeof(glm::vec4), [&](VkCommandBuffer cmd, VkBuffer dst) {
-                testing::test_barrier(
-                    cmd, depth->handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-                record_ambient_occlusion(cmd, *pass, *images, *depth, r.pipelines, r.pool,
+                record_ambient_occlusion(cmd, r.graph, *pass, targets, r.pipelines, r.pool,
                                          r.frame_data.device_address(), draws);
+                r.graph.begin_pass(cmd, "lit with occlusion",
+                                   std::array{ImageAccess{targets.visibility, ImageUse::Sampled}});
                 record_offscreen_test(cmd, dst, r.output, &r.depth, [&](VkCommandBuffer scene) {
                     record_mesh_draws(scene, r.pipelines, r.pool, r.environment, r.shadow_map,
                                       r.frame_data.device_address(), draws, MaterialPass::Opaque, {}, false, {}, input);
@@ -185,40 +188,15 @@ void test_shadows(const GpuContext& gpu, Checker& c)
                      .mesh = r.box,
                      .casts_shadow = false},
         };
-        const auto transition = [&](VkCommandBuffer cmd, VkImageLayout from, VkImageLayout to,
-                                    VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-                                    VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
-            const VkImageMemoryBarrier2 image_barrier{
-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                .srcStageMask = src_stage,
-                .srcAccessMask = src_access,
-                .dstStageMask = dst_stage,
-                .dstAccessMask = dst_access,
-                .oldLayout = from,
-                .newLayout = to,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = map.handle(),
-                .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .levelCount = 1, .layerCount = 1},
-            };
-            const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                                              .imageMemoryBarrierCount = 1,
-                                              .pImageMemoryBarriers = &image_barrier};
-            vkCmdPipelineBarrier2(cmd, &dependency);
-        };
         const auto record = [&](VkCommandBuffer cmd, VkBuffer dst) {
-            record_shadow_pass(cmd, r.shadow_map, r.pipelines, r.pool, r.frame_data.device_address(), draws);
-            transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT,
-                       VK_ACCESS_2_TRANSFER_READ_BIT);
+            record_shadow_pass(cmd, r.graph, r.shadow_map, r.shadow_images, r.pipelines, r.pool,
+                               r.frame_data.device_address(), draws);
+            r.graph.begin_pass(cmd, "readback", std::array{ImageAccess{r.shadow_images.map, ImageUse::CopyFrom}});
             const VkBufferImageCopy region{
                 .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .layerCount = 1},
                 .imageExtent = {.width = side, .height = side, .depth = 1},
             };
             vkCmdCopyImageToBuffer(cmd, map.handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &region);
-            transition(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         };
         const std::size_t texels = std::size_t{side} * side;
         const std::vector<std::byte> bytes = read_back(gpu, c, texels * sizeof(float), record);

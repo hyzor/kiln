@@ -3,43 +3,9 @@
 #include "kiln/core/assert.hpp"
 
 #include <array>
-#include <cstdint>
 #include <utility>
 
 namespace kiln {
-namespace {
-
-VkImageMemoryBarrier2 barrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to,
-                              VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-                              VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) noexcept
-{
-    return {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = src_stage,
-            .srcAccessMask = src_access,
-            .dstStageMask = dst_stage,
-            .dstAccessMask = dst_access,
-            .oldLayout = from,
-            .newLayout = to,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = {.aspectMask = aspect, .levelCount = 1, .layerCount = 1}};
-}
-
-template <std::size_t N>
-void pipeline_barrier(VkCommandBuffer cmd, const std::array<VkImageMemoryBarrier2, N>& barriers) noexcept
-{
-    const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                                      .imageMemoryBarrierCount = static_cast<std::uint32_t>(N),
-                                      .pImageMemoryBarriers = barriers.data()};
-    vkCmdPipelineBarrier2(cmd, &dependency);
-}
-
-constexpr VkPipelineStageFlags2 kDepthTests =
-    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-
-} // namespace
-
 std::expected<SceneSamplers, std::string> SceneSamplers::create(const GpuContext& gpu)
 {
     auto color = Sampler::create(gpu, {.filter = VK_FILTER_LINEAR,
@@ -57,84 +23,54 @@ std::expected<SceneSamplers, std::string> SceneSamplers::create(const GpuContext
     return SceneSamplers{.color = std::move(*color), .depth = std::move(*depth)};
 }
 
-void record_scene_color_capture(VkCommandBuffer cmd, const Image& color, const Image& depth,
-                                const Image& color_copy, const Image& depth_copy) noexcept
+void record_scene_color_capture(VkCommandBuffer cmd, RenderGraph& graph, const SceneCopyImages& images) noexcept
 {
-    const VkExtent2D extent = color.extent();
-    KILN_ASSERT(color_copy.extent().width == extent.width && color_copy.extent().height == extent.height &&
-                    color_copy.format() == color.format() && depth_copy.extent().width == depth.extent().width &&
-                    depth_copy.extent().height == depth.extent().height && depth_copy.format() == depth.format(),
+    const GraphImage& color = graph.image(images.color);
+    const GraphImage& depth = graph.image(images.depth);
+    const GraphImage& color_copy = graph.image(images.color_copy);
+    const GraphImage& depth_copy = graph.image(images.depth_copy);
+    const VkExtent2D extent = color.extent;
+    KILN_ASSERT(color_copy.extent.width == extent.width && color_copy.extent.height == extent.height &&
+                    depth.extent.width == extent.width && depth.extent.height == extent.height &&
+                    depth_copy.extent.width == extent.width && depth_copy.extent.height == extent.height,
                 "the scene copies must match the color and depth targets");
     vkCmdEndRendering(cmd);
-
-    // Color and depth: attachment writes -> copy sources. Copies: an earlier transparent pass's reads
-    // (write-after-read: an execution dependency suffices) -> copy destinations, old contents discarded.
-    pipeline_barrier(
-        cmd, std::array{
-                 barrier(color.handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
-                         VK_ACCESS_2_TRANSFER_READ_BIT),
-                 barrier(color_copy.handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                         VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
-                 barrier(depth.handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kDepthTests,
-                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
-                         VK_ACCESS_2_TRANSFER_READ_BIT),
-                 barrier(depth_copy.handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                         VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
-             });
+    graph.begin_pass(cmd, "scene copy",
+                     std::array{ImageAccess{images.color, ImageUse::CopyFrom},
+                                ImageAccess{images.depth, ImageUse::CopyFrom},
+                                ImageAccess{images.color_copy, ImageUse::CopyTo, Contents::Discard},
+                                ImageAccess{images.depth_copy, ImageUse::CopyTo, Contents::Discard}});
 
     const VkImageCopy color_region{
         .srcSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
         .dstSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
         .extent = {.width = extent.width, .height = extent.height, .depth = 1},
     };
-    vkCmdCopyImage(cmd, color.handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color_copy.handle(),
+    vkCmdCopyImage(cmd, color.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color_copy.handle,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &color_region);
     const VkImageCopy depth_region{
         .srcSubresource = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .layerCount = 1},
         .dstSubresource = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .layerCount = 1},
         .extent = {.width = extent.width, .height = extent.height, .depth = 1},
     };
-    vkCmdCopyImage(cmd, depth.handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depth_copy.handle(),
+    vkCmdCopyImage(cmd, depth.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depth_copy.handle,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &depth_region);
 
-    // Color and depth: copy reads -> attachments again (write-after-read, plus load-op reads). Copies: written ->
-    // sampled. Depth resumes writable, as before the capture.
-    pipeline_barrier(
-        cmd, std::array{
-                 barrier(color.handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                         VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
-                 barrier(color_copy.handle(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                         VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
-                 barrier(depth.handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                         VK_ACCESS_2_TRANSFER_READ_BIT, kDepthTests,
-                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
-                 barrier(depth_copy.handle(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                         VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
-             });
-
+    graph.begin_pass(cmd, "scene, resumed",
+                     std::array{ImageAccess{images.color, ImageUse::ColorTarget},
+                                ImageAccess{images.depth, ImageUse::DepthTarget},
+                                ImageAccess{images.color_copy, ImageUse::Sampled},
+                                ImageAccess{images.depth_copy, ImageUse::Sampled}});
     const VkRenderingAttachmentInfo color_attachment{
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = color.view(),
+        .imageView = color.view,
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
     };
     const VkRenderingAttachmentInfo depth_attachment{
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = depth.view(),
+        .imageView = depth.view,
         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,

@@ -2,6 +2,7 @@
 
 #include "kiln/core/assert.hpp"
 #include "kiln/render/environment.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/shadow.hpp"
 
 #include <glm/gtc/packing.hpp>
@@ -208,7 +209,7 @@ void record_mesh_draws(VkCommandBuffer cmd, const LitPipelines& pipelines, const
     const auto map = [&](const Image& image, VkSampler sampler) {
         return VkDescriptorImageInfo{.sampler = sampler,
                                      .imageView = image.view(),
-                                     .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                                     .imageLayout = image_layout(ImageUse::Sampled, image.aspect())};
     };
     const bool reads_scene = pass != MaterialPass::Opaque;
     KILN_ASSERT(!reads_scene || (scene.color != VK_NULL_HANDLE && scene.depth != VK_NULL_HANDLE),
@@ -227,7 +228,7 @@ void record_mesh_draws(VkCommandBuffer cmd, const LitPipelines& pipelines, const
                               .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         VkDescriptorImageInfo{.sampler = scene.depth_sampler,
                               .imageView = scene.depth,
-                              .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                              .imageLayout = image_layout(ImageUse::Sampled, VK_IMAGE_ASPECT_DEPTH_BIT)},
         // No probe image yet (disabled or never captured): the environment specular cube stands in, so the
         // descriptor is always valid; the frame-data flag decides whether shaders sample it as a probe.
         probe.cube != VK_NULL_HANDLE && probe.sampler != VK_NULL_HANDLE

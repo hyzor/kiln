@@ -6,12 +6,12 @@ generated visual demos, and [Taw](https://github.com/hyzor/taw) is a first-class
 > **Live document.** Status markers: ✅ done · 🚧 in progress · ⏳ planned. Decisions and findings are in [HANDBOOK.md](HANDBOOK.md), measurements in
 > [PERF.md](PERF.md). What was done before 2027-01-02 is in [Taw's plan history](https://github.com/hyzor/taw/blob/main/docs/plan-history.md).
 
-**Now:** step 1, the render graph (plan below, approved 2027-01-02): 1.1 and 1.2 are done, 1.3 is next.
+**Now:** step 1, the render graph (plan below, approved 2027-01-02): 1.1 to 1.3 are done, 1.4 is next.
 
 ## Approach
-- **A small render graph:** a pass names the images and buffers it reads and writes; the graph places the barriers and times each pass. Its passes are
-  declared once, so a frame allocates nothing. The existing passes move onto it, and a program adds its own (step 2). Without it every new technique adds
-  barriers by hand to `renderer.cpp`.
+- **A small render graph:** a pass names the images it uses while it is recorded; the graph places the barriers and times each pass. Its images are
+  registered once and its storage is fixed, so a frame allocates nothing. The existing passes move onto it, and a program adds its own (step 2). Without it
+  every new technique adds barriers by hand to `renderer.cpp`.
 - **Passes are optional:** one that isn't asked for creates no pipeline, image or shader file.
 - **Techniques come when a demo needs them,** each with its GPU cost in PERF.md and a switch. Ray tracing stays optional: Kiln must run without it.
 
@@ -31,8 +31,8 @@ generated visual demos, and [Taw](https://github.com/hyzor/taw) is a first-class
 - 6 ⏳ **Physics in the demos,** on `kiln::physics`: many bodies drawn instanced, then ragdolls on step 5's skeletons.
 
 ### Step 1 in detail: the render graph
-**Today** seven files in `src/render/` each have their own barrier helper, and every barrier spells out what came before it. That knowledge is spread out: the
-particle pass must know whether the resolve ran to name the depth image's layout, and a new pass means re-checking its neighbours.
+**Before this step** seven files in `src/render/` each had their own barrier helper, and every barrier spelled out what came before it. That knowledge was spread
+out: the particle pass had to know whether the resolve ran to name the depth image's layout, and a new pass meant re-checking its neighbours.
 
 **Approach:**
 - **The graph knows each image's state** (layout, last write, reads since), and keeps it from frame to frame. A pass says what it does with an image:
@@ -46,8 +46,8 @@ particle pass must know whether the resolve ran to name the depth image's layout
   benchmark and the older rows in PERF.md remain comparable.
 - **Frames in flight and the two history images** need nothing special: an image's state outlives the frame, and the history swap picks which image a pass names.
 
-**Left by hand:** barriers outside a frame (uploads, the environment, creation), and the probe's own faces and mip levels. The graph sees the probe's cube as
-one image, sampled before and after its pass.
+**Left by hand:** barriers outside a frame (uploads, the environment, creation), and the probe's cubes. Their barriers work face by face and mip by mip within
+a capture, and outside one they are only ever sampled, so the graph doesn't know them.
 
 **Not in this step:**
 - **Sharing memory between images.** At 1080p the screen-size images take about 115 MB, and only the 2 MB half-size occlusion image could share with
@@ -59,7 +59,8 @@ one image, sampled before and after its pass.
 - 1.1 ✅ done (2027-01-02) **The graph and its tests.** `render_graph.hpp/.cpp`. Working out the barriers is a function without a GPU, so its tests compare them directly: write
   then read, read then write, two reads in a row (no second barrier), discarded contents, a skipped pass, the next frame, swapped history. Reading an image nobody wrote is an assertion.
 - 1.2 ✅ done (2027-01-02) **The passes after the scene:** resolve, motion vectors, particles, tonemap, overlays, screenshots, present. The first PR: 1.1 and 1.2.
-- 1.3 ⏳ **The passes up to the scene:** shadows, occlusion, the probe's outside, the opaque scene, its copy and the transparent pass. The barrier helpers go. The second PR.
+- 1.3 ✅ done (2027-01-02) **The passes up to the scene:** shadows, occlusion, what a probe capture reads, the opaque scene, its copy and the transparent pass. Their barrier
+  helpers are gone. The second PR.
 - 1.4 ⏳ **Taw moves its pin,** after its benchmark views and GPU times are compared.
 
 **Checks,** besides the verify wrapper (synchronization validation is on in Debug):

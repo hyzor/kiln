@@ -8,6 +8,8 @@
 // smoothly follows the reflecting object), at the desc's cadence. Two cubes ping-pong per capture, so draws inside a
 // capture that sample the probe see the previous capture, without a feedback loop. Both cubes start cleared to black
 // in SHADER_READ_ONLY_OPTIMAL layout, and a capture leaves the newly written cube in that layout too, mips built.
+// The cubes aren't in the render graph: outside a capture, whose barriers work face by face and mip by mip, they are
+// only ever sampled.
 //
 // Face views follow the Vulkan cube convention (cube.glsl): layer 0..5 = +X, -X, +Y, -Y, +Z, -Z. Rasterising
 // into a face needs a mirrored view basis (the cube's texel axes are left-handed seen from the centre), which
@@ -54,7 +56,7 @@ public:
     static constexpr std::uint32_t kFrameSlots = 2;
 
     // Creates the cubes (cleared black), depth target, dummy scene inputs and frame-data buffers, and leaves
-    // every image in SHADER_READ_ONLY_OPTIMAL layout (the depth target's layout is undefined between faces).
+    // all of them ready to be sampled (the depth target's layout is undefined between faces).
     [[nodiscard]] static std::expected<ReflectionProbe, std::string> create(const GpuContext& gpu,
                                                                             const ReflectionProbeDesc& desc);
 
@@ -116,7 +118,8 @@ private:
 // camera matrices, the camera position and probe_position: the previous capture's anchor, because binding 7 holds that
 // cube, with the enabled and capturing flags. Before the first capture binding 7 is the environment stand-in, so only
 // capturing is set, and shaders sample the environment plainly instead of box-projecting the stand-in as a local
-// capture. The shadow map must already hold this frame's map if base has shadow bounds, as in the main view.
+// capture. The shadow map must already hold this frame's map if base has shadow bounds, as in the main view, and both
+// its maps must be ready to be sampled (ImageUse::Sampled).
 // `frame_slot` selects the per-face frame-data buffer (< ReflectionProbe::kFrameSlots; the renderer passes its
 // frame-in-flight index, whose fence it has waited). Slot reuse restriction: the face data is written into the slot's
 // mapped buffer at record time, so a second capture with the same frame_slot before the first capture's submission has

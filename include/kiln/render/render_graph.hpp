@@ -63,6 +63,8 @@ struct ImageState {
 // `image`, and the mip levels and layers).
 [[nodiscard]] std::optional<VkImageMemoryBarrier2> next_barrier(ImageState& state, ImageUse use, Contents contents,
                                                                 VkImageAspectFlags aspect) noexcept;
+// The state of an image last used as `use` by commands outside the graph (its creation), to bind it with.
+[[nodiscard]] ImageState state_after(ImageUse use, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) noexcept;
 
 enum class ImageId : std::uint8_t {};
 inline constexpr ImageId kNoImage{0xFF}; // for the optional inputs of a pass

@@ -48,8 +48,9 @@ struct TemporalResolve {
                                                                             VkFormat format);
 };
 
-// The resolve's images, all of the same extent. `history`, and the motion vectors of this frame and the previous one
-// (motion_vectors.hpp), are kNoImage when there are none: an image that isn't given isn't read, whatever it holds.
+// The resolve's images, all of the same extent. `color`, `depth` and `output` are required; `history`, and the motion
+// vectors of this frame and the previous one (motion_vectors.hpp), are kNoImage when there are none: an image that isn't
+// given isn't read, whatever it holds.
 struct TemporalResolveImages {
     ImageId color = kNoImage; // the scene
     ImageId depth = kNoImage;

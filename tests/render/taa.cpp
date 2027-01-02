@@ -245,9 +245,9 @@ void test_temporal_resolve(const GpuContext& gpu, Checker& c)
             const ImageId depth_id = graph.add_image("depth");
             const ImageId history_id = graph.add_image("history");
             const ImageId output_id = graph.add_image("output");
-            graph.bind(color_id, source, testing::state_after(ImageUse::ColorTarget));
-            graph.bind(depth_id, *depth, testing::state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
-            graph.bind(history_id, history, testing::state_after(ImageUse::Sampled));
+            graph.bind(color_id, source, state_after(ImageUse::ColorTarget));
+            graph.bind(depth_id, *depth, state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
+            graph.bind(history_id, history, state_after(ImageUse::Sampled));
             graph.bind(output_id, *output);
             // An image that is both the input and the history is read once, as the color.
             const bool same_image = &history == &source;
@@ -511,15 +511,15 @@ void test_temporal_resolve_motion(const GpuContext& gpu, Checker& c)
                                                .motion = now_drawn ? graph.add_image("motion") : kNoImage,
                                                .previous_motion =
                                                    before_drawn ? graph.add_image("previous motion") : kNoImage};
-            graph.bind(images.color, *color, testing::state_after(ImageUse::ColorTarget));
-            graph.bind(images.depth, *depth, testing::state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
-            graph.bind(images.history, *history, testing::state_after(ImageUse::Sampled));
+            graph.bind(images.color, *color, state_after(ImageUse::ColorTarget));
+            graph.bind(images.depth, *depth, state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
+            graph.bind(images.history, *history, state_after(ImageUse::Sampled));
             graph.bind(images.output, *output);
             if (now_drawn) {
-                graph.bind(images.motion, *motion, testing::state_after(ImageUse::Sampled));
+                graph.bind(images.motion, *motion, state_after(ImageUse::Sampled));
             }
             if (before_drawn) {
-                graph.bind(images.previous_motion, *previous_motion, testing::state_after(ImageUse::Sampled));
+                graph.bind(images.previous_motion, *previous_motion, state_after(ImageUse::Sampled));
             }
             record_temporal_resolve(cmd, graph, *resolve, images, frame_data->device_address(), weight);
             graph.begin_pass(cmd, "readback", std::array{ImageAccess{images.output, ImageUse::CopyFrom}});

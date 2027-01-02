@@ -105,6 +105,7 @@ std::expected<std::unique_ptr<Renderer>, std::string> Renderer::create(GpuContex
         return std::unexpected(std::move(shadow_map.error()));
     }
     renderer->shadow_map_ = std::move(*shadow_map);
+    renderer->shadow_ids_ = renderer->shadow_map_.add_to(renderer->graph_);
     auto reflection_probe = ReflectionProbe::create(gpu, desc.reflection_probe);
     if (!reflection_probe) {
         return std::unexpected(std::move(reflection_probe.error()));
@@ -349,6 +350,10 @@ std::expected<void, std::string> Renderer::create_targets()
     motion_images_ = std::move(motion);
     graph_.bind(hdr_id_, hdr_);
     graph_.bind(depth_id_, depth_);
+    graph_.bind(scene_color_id_, scene_color_);
+    graph_.bind(scene_depth_id_, scene_depth_);
+    graph_.bind(occlusion_half_id_, occlusion_images_.half);
+    graph_.bind(occlusion_id_, occlusion_images_.visibility);
     for (std::size_t i = 0; i < history_.size(); ++i) {
         graph_.bind(history_ids_[i], history_[i]);
         graph_.bind(motion_ids_[i], motion_images_[i]);
@@ -668,10 +673,6 @@ std::optional<Frame> Renderer::begin_frame(std::uint64_t tag)
 
     slot.tag = tag;
     graph_.begin_timing(slot.cmd, slot.timer);
-    // Here rather than in begin_scene(), as the ambient occlusion draws into the depth target before it.
-    graph_.begin_pass(slot.cmd, "scene targets",
-                      std::array{ImageAccess{hdr_id_, ImageUse::ColorTarget, Contents::Discard},
-                                 ImageAccess{depth_id_, ImageUse::DepthTarget, Contents::Discard}});
 
     scene_recorded_ = false;
     scene_pass_ = MaterialPass::Opaque;
@@ -696,7 +697,17 @@ void Renderer::draw_shadows(const Frame& frame, std::span<const MeshDraw> draws)
     if (!frame_data_written_) {
         return; // the write failed: the renderer has stopped, and the shader would read stale data
     }
-    record_shadow_pass(frame.cmd, shadow_map_, lit_, meshes_, frame.frame_data, draws);
+    // Only for the measured time: the pass starts, vertex shading included, when all earlier work is done, which is when
+    // the frame's first timestamp is written. The maps' own barriers wait for nothing but the last reads of the maps.
+    const VkMemoryBarrier2 after_timestamp{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                           .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                           .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                                                           VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT};
+    const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                      .memoryBarrierCount = 1,
+                                      .pMemoryBarriers = &after_timestamp};
+    vkCmdPipelineBarrier2(frame.cmd, &dependency);
+    record_shadow_pass(frame.cmd, graph_, shadow_map_, shadow_ids_, lit_, meshes_, frame.frame_data, draws);
     graph_.mark(frame.cmd, kShadow);
     shadows_recorded_ = true;
 }
@@ -710,9 +721,12 @@ bool Renderer::capture_reflection_probe(const Frame& frame, std::span<const Mesh
     if (!frame_data_written_ || in_scene_ || scene_recorded_ || probe_recorded_ || occlusion_recorded_) {
         return false;
     }
+    graph_.begin_pass(frame.cmd, "probe capture",
+                      std::array{ImageAccess{shadow_ids_.map, ImageUse::Sampled},
+                                 ImageAccess{shadow_ids_.transmittance, ImageUse::Sampled}});
     if (!record_reflection_probe_capture(frame.cmd, reflection_probe_, lit_, meshes_, environment_, shadow_map_,
                                          sky_, frame_data_, position, draws, slot_index_)) {
-        return false; // skipped: nothing was recorded, and the capture may be retried
+        return false; // skipped: no capture was recorded, and it may be retried
     }
     // The main view samples the capture just recorded (draw_meshes binds it), so its frame data must carry this
     // capture's anchor with enabled set, whatever the caller set for the previous cube. Capturing is not set here:
@@ -740,7 +754,9 @@ void Renderer::draw_ambient_occlusion(const Frame& frame, std::span<const MeshDr
     if (!frame_data_written_ || in_scene_ || scene_recorded_ || occlusion_recorded_) {
         return;
     }
-    record_ambient_occlusion(frame.cmd, occlusion_, occlusion_images_, depth_, lit_, meshes_, frame.frame_data, draws);
+    record_ambient_occlusion(frame.cmd, graph_, occlusion_,
+                             {.half = occlusion_half_id_, .visibility = occlusion_id_, .depth = depth_id_}, lit_,
+                             meshes_, frame.frame_data, draws);
     graph_.mark(frame.cmd, kOcclusion);
     occlusion_recorded_ = true;
     // Tells the scene's shaders to read it. Rewriting the mapped buffer before submission is safe, as in
@@ -755,6 +771,12 @@ void Renderer::draw_ambient_occlusion(const Frame& frame, std::span<const MeshDr
 void Renderer::begin_scene(const Frame& frame, const glm::vec4& clear_color) noexcept
 {
     KILN_ASSERT(!in_scene_ && !scene_recorded_, "begin_scene called twice in one frame");
+    graph_.begin_pass(frame.cmd, "scene",
+                      std::array{ImageAccess{hdr_id_, ImageUse::ColorTarget, Contents::Discard},
+                                 ImageAccess{depth_id_, ImageUse::DepthTarget, Contents::Discard},
+                                 ImageAccess{shadow_ids_.map, ImageUse::Sampled},
+                                 ImageAccess{shadow_ids_.transmittance, ImageUse::Sampled},
+                                 ImageAccess{occlusion_recorded_ ? occlusion_id_ : kNoImage, ImageUse::Sampled}});
     const VkRenderingAttachmentInfo color{
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = hdr_.view(),
@@ -849,7 +871,11 @@ void Renderer::capture_scene_color(const Frame& frame) noexcept
         return;
     }
     graph_.mark(frame.cmd, kScene); // inside the rendering pass: the opaque scene ends here
-    record_scene_color_capture(frame.cmd, hdr_, depth_, scene_color_, scene_depth_);
+    record_scene_color_capture(frame.cmd, graph_,
+                               {.color = hdr_id_,
+                                .depth = depth_id_,
+                                .color_copy = scene_color_id_,
+                                .depth_copy = scene_depth_id_});
     scene_pass_ = MaterialPass::Transparent;
 }
 
