@@ -143,9 +143,13 @@ std::expected<void, std::string> run(RunFor run_for)
     if (!gpu) {
         return std::unexpected(gpu.error());
     }
-    // One sample: temporal anti-aliasing needs the jitter and history that falling_boxes shows.
-    auto renderer =
-        kiln::Renderer::create(**gpu, *window, {.present_mode = kiln::PresentMode::Fifo, .taa_samples = 1});
+    // Only what it draws: a shadowed box under the sky. One sample: temporal anti-aliasing needs the jitter and history
+    // that falling_boxes shows.
+    auto renderer = kiln::Renderer::create(
+        **gpu, *window,
+        {.present_mode = kiln::PresentMode::Fifo,
+         .features = {.reflections = false, .occlusion = false, .scene_copy = false, .particles = false},
+         .taa_samples = 1});
     if (!renderer) {
         return std::unexpected(renderer.error());
     }

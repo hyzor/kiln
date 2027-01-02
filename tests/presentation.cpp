@@ -31,7 +31,9 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 namespace kiln {
 namespace {
@@ -101,6 +103,22 @@ constexpr std::uint32_t kWithParticles = 16;
 constexpr std::uint32_t kWithOverlay = 32;
 constexpr std::uint32_t kWithReflections = 64;
 constexpr std::uint32_t kCombinations = 128;
+// The first combination again at the end, so that a frame without reflections also follows one with them.
+constexpr std::uint32_t kCombinationFrames = kCombinations + 1;
+
+// Where GpuTimes::passes has the time of a pass that can be left out. Motion vectors have none of their own.
+struct OptionalPassTime {
+    std::uint32_t combination_bit = 0;
+    std::size_t time = 0;
+};
+constexpr std::array kOptionalPassTimes{
+    OptionalPassTime{.combination_bit = kWithShadows, .time = 0},
+    OptionalPassTime{.combination_bit = kWithReflections, .time = 1},
+    OptionalPassTime{.combination_bit = kWithOcclusion, .time = 2},
+    OptionalPassTime{.combination_bit = kWithSceneCopy, .time = 4},
+    OptionalPassTime{.combination_bit = kWithParticles, .time = 5},
+    OptionalPassTime{.combination_bit = kWithOverlay, .time = 7},
+};
 
 // An overlay that fills the image with pure red.
 void fill_red(void* user, VkCommandBuffer cmd) noexcept
@@ -111,18 +129,24 @@ void fill_red(void* user, VkCommandBuffer cmd) noexcept
     vkCmdClearAttachments(cmd, 1, &red, 1, &all);
 }
 
-// Whether the middle of a captured image is the overlay's red.
-bool is_red(const CapturedImage& image)
+// What the middle of a captured image shows: the overlay's red, the transparent box's green or the rest of the scene.
+enum class Middle : std::uint8_t { Overlay, Transparent, Scene };
+
+Middle middle_of(const CapturedImage& image)
 {
     const std::size_t at = (std::size_t{image.height} / 2 * image.width + image.width / 2) * 4;
     const auto red = std::to_integer<int>(image.pixels[at + (image.bgra ? 2 : 0)]);
     const auto green = std::to_integer<int>(image.pixels[at + 1]);
-    return red == 255 && green == 0;
+    const auto blue = std::to_integer<int>(image.pixels[at + (image.bgra ? 0 : 2)]);
+    if (red == 255 && green == 0) {
+        return Middle::Overlay;
+    }
+    return green > 2 * std::max(red, blue) ? Middle::Transparent : Middle::Scene;
 }
 
 // Frames with every combination of optional passes, a screenshot of each (before the overlays in every other one) and a
-// swapchain rebuild halfway. That each leaves the images as the next one needs them is checked by the validation layers
-// (the run's summary must be clean); here, that the screenshot shows what it should and only recorded passes take time.
+// swapchain rebuild on the way. That each leaves the images as the next one needs them is checked by the validation
+// layers (the run's summary must be clean); here, that the screenshot shows what it should and only recorded passes take time.
 void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_samples, Checker& c)
 {
     auto created = Renderer::create(gpu, window, {.present_mode = PresentMode::Mailbox, .taa_samples = taa_samples});
@@ -147,7 +171,8 @@ void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_s
     const std::array draws{MeshDraw{.mesh = *mesh, .dynamic = true},
                            MeshDraw{.model = glm::translate(glm::mat4{1.0f}, glm::vec3{0.0f, 0.0f, 2.0f}),
                                     .mesh = *mesh,
-                                    .material = *transparent}};
+                                    .material = *transparent,
+                                    .params = {0.0f, 1.0f, 0.0f, 1.0f}}}; // its marker colour: green
     const std::array particles{ParticleSprite{.position = {0.0f, 2.0f, 0.0f}, .size = 0.2f, .color = glm::vec4{1.0f}}};
     const Camera camera{.position = {0.0f, 0.0f, 5.0f}};
 
@@ -163,20 +188,22 @@ void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_s
         if (const auto image = renderer.take_capture()) {
             const auto of = static_cast<std::uint32_t>(image->tag);
             ++captures;
-            wrong_captures += is_red(*image) != ((of & kWithOverlay) != 0 && !before_overlays(of)) ? 1u : 0u;
+            const Middle below = (of & kWithSceneCopy) != 0 ? Middle::Transparent : Middle::Scene;
+            const Middle expected = (of & kWithOverlay) != 0 && !before_overlays(of) ? Middle::Overlay : below;
+            wrong_captures += middle_of(*image) != expected ? 1u : 0u;
         }
         if (const auto times = renderer.take_gpu_times()) {
-            const auto has = [&](std::uint32_t pass) { return (times->tag & pass) != 0; };
-            const auto zero = [&](std::size_t pass) { return times->passes[pass] == 0.0; };
             ++timed;
-            const bool wrong = (!has(kWithShadows) && !zero(0)) || (!has(kWithReflections) && !zero(1)) ||
-                               (!has(kWithOcclusion) && !zero(2)) || (!has(kWithSceneCopy) && !zero(4)) ||
-                               (!has(kWithParticles) && !zero(5)) || (!has(kWithOverlay) && !zero(7));
+            const bool wrong = std::ranges::any_of(kOptionalPassTimes, [&](const OptionalPassTime& pass) {
+                return (times->tag & pass.combination_bit) == 0 && times->passes[pass.time] != 0.0;
+            });
             wrong_times += wrong ? 1u : 0u;
         }
     };
-    for (std::uint32_t i = 0; i < kCombinations; ++i) {
-        if (i == kCombinations / 2) {
+    for (std::uint32_t frame_index = 0; frame_index < kCombinationFrames; ++frame_index) {
+        const std::uint32_t i = frame_index % kCombinations;
+        // Not where the reflections start: a rebuild waits for the GPU, which would hide a missing barrier there.
+        if (frame_index == kCombinations / 4) {
             renderer.request_swapchain_rebuild();
         }
         if (can_capture) {
@@ -219,13 +246,112 @@ void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_s
         ++drawn;
         collect();
     }
-    c.check(drawn == kCombinations, std::format("{} of {} combinations of passes drawn, {} TAA sample(s)", drawn,
-                                                kCombinations, taa_samples));
+    c.check(drawn == kCombinationFrames,
+            std::format("{} of {} frames with every combination of passes, {} TAA sample(s)", drawn, kCombinationFrames,
+                        taa_samples));
     c.check(reflections == kCombinations / 2, std::format("{} reflection captures recorded", reflections));
-    c.check(!can_capture || (captures + Renderer::kFramesInFlight >= kCombinations && wrong_captures == 0),
-            std::format("{} screenshots show the overlay only when taken after it ({} wrong)", captures, wrong_captures));
+    c.check(!can_capture || (captures + Renderer::kFramesInFlight >= kCombinationFrames && wrong_captures == 0),
+            std::format("{} screenshots show the overlay and the transparent box only when drawn ({} wrong)", captures, wrong_captures));
     c.check(gpu.timestamp_valid_bits() == 0 || (timed > 0 && wrong_times == 0),
             std::format("a pass that didn't run takes no time ({} of {} frames wrong)", wrong_times, timed));
+}
+
+// A renderer without some of its features, and every pass it still has: nothing that is left may need what is off. What
+// the frames bind and use is checked by the validation layers, as above.
+void test_features(GpuContext& gpu, Window& window, std::string_view name, const RendererFeatures& wanted, Checker& c)
+{
+    auto created =
+        Renderer::create(gpu, window, {.present_mode = PresentMode::Mailbox, .features = wanted, .taa_samples = 4});
+    std::unique_ptr<Renderer>* renderer_ptr = c.expect(created, std::format("renderer created: {}", name));
+    if (renderer_ptr == nullptr) {
+        return;
+    }
+    Renderer& renderer = **renderer_ptr;
+    const RendererFeatures& has = renderer.features();
+    const auto off = [](bool asked, bool got) { return asked || !got; };
+    c.check(off(wanted.meshes, has.meshes) && off(wanted.sky, has.sky) && off(wanted.shadows, has.shadows) &&
+                off(wanted.reflections, has.reflections) && off(wanted.occlusion, has.occlusion) &&
+                off(wanted.scene_copy, has.scene_copy) && off(wanted.particles, has.particles),
+            std::format("{}: what was switched off is off", name));
+    c.check((has.meshes || (!has.shadows && !has.reflections && !has.occlusion)) && (has.sky || !has.reflections),
+            std::format("{}: what needs a feature that is off is off too", name));
+
+    std::vector<MeshDraw> draws;
+    const MaterialDesc transparent{.fragment_shader = "scene_copy_test.frag",
+                                   .debug_name = "self-test transparent",
+                                   .pass = MaterialPass::Transparent,
+                                   .sun_transmittance_shader = "sun_transmittance_test.frag"};
+    auto material = renderer.add_material(transparent);
+    c.check(material.has_value() == has.meshes, std::format("{}: materials only with meshes", name));
+    if (has.meshes && material) {
+        UploadBatch upload{gpu};
+        auto mesh = renderer.meshes().add(upload, procgen::box(glm::vec3{1.0f}));
+        auto uploaded = upload.submit();
+        if (!c.expect(mesh, "box mesh added") || !c.expect(uploaded, "box mesh uploaded")) {
+            return;
+        }
+        draws = {MeshDraw{.mesh = *mesh, .dynamic = true},
+                 MeshDraw{.model = glm::translate(glm::mat4{1.0f}, glm::vec3{0.0f, 0.0f, 2.0f}),
+                          .mesh = *mesh,
+                          .material = *material,
+                          .params = {0.0f, 1.0f, 0.0f, 1.0f}, // its marker colour: green
+                          .casts_shadow = false}};
+    }
+    const std::array particles{ParticleSprite{.position = {0.0f, 2.0f, 0.0f}, .size = 0.2f, .color = glm::vec4{1.0f}}};
+    const Camera camera{.position = {0.0f, 0.0f, 5.0f}};
+    constexpr std::uint32_t kFrames = 6;
+    std::uint32_t drawn = 0;
+    std::uint32_t captures = 0;
+    std::uint32_t wrong_captures = 0;
+    const bool can_capture = renderer.request_capture();
+    const Middle expected = has.meshes && has.scene_copy ? Middle::Transparent : Middle::Scene;
+    for (std::uint32_t i = 0; i < kFrames; ++i) {
+        if (i == kFrames / 2) {
+            renderer.request_swapchain_rebuild();
+        }
+        (void)renderer.request_capture();
+        auto frame = renderer.begin_frame(i);
+        if (!frame) {
+            break;
+        }
+        const float aspect = static_cast<float>(frame->extent.width) / static_cast<float>(frame->extent.height);
+        renderer.set_frame_data(*frame, make_frame_data(camera, aspect, SunLight{}, 0.0f));
+        if (has.shadows) {
+            renderer.draw_shadows(*frame, draws);
+        }
+        if (has.reflections) {
+            (void)renderer.capture_reflection_probe(*frame, draws, glm::vec3{0.0f, 3.0f, 0.0f});
+        }
+        if (has.occlusion) {
+            renderer.draw_ambient_occlusion(*frame, draws);
+        }
+        renderer.begin_scene(*frame, glm::vec4{0.1f, 0.2f, 0.3f, 1.0f});
+        if (has.sky) {
+            renderer.draw_sky(*frame);
+        }
+        renderer.draw_meshes(*frame, draws);
+        if (has.scene_copy) {
+            renderer.capture_scene_color(*frame);
+            renderer.draw_meshes(*frame, draws);
+        }
+        renderer.end_scene(*frame);
+        renderer.draw_motion_vectors(*frame, draws);
+        if (has.particles) {
+            renderer.draw_particles(*frame, particles);
+        }
+        renderer.end_frame(*frame);
+        if (renderer.failed()) {
+            break;
+        }
+        ++drawn;
+        if (const auto image = renderer.take_capture()) {
+            ++captures;
+            wrong_captures += middle_of(*image) != expected ? 1u : 0u;
+        }
+    }
+    c.check(drawn == kFrames && (!can_capture || (captures > 0 && wrong_captures == 0)),
+            std::format("{}: {} of {} frames drawn, {} of {} screenshots wrong", name, drawn, kFrames, wrong_captures,
+                        captures));
 }
 
 } // namespace
@@ -293,6 +419,17 @@ bool run_presentation_self_test(GpuContext& gpu, Window& window)
     log::info("Self test: every combination of passes");
     test_pass_combinations(gpu, window, 1, c);
     test_pass_combinations(gpu, window, 4, c);
+
+    log::info("Self test: renderers without some features");
+    test_features(gpu, window, "nothing optional",
+                  {.meshes = false, .sky = false, .scene_copy = false, .particles = false}, c);
+    test_features(gpu, window, "no meshes", {.meshes = false}, c);
+    test_features(gpu, window, "no sky", {.sky = false}, c);
+    test_features(gpu, window, "no shadows", {.shadows = false}, c);
+    test_features(gpu, window, "no reflections", {.reflections = false}, c);
+    test_features(gpu, window, "no occlusion", {.occlusion = false}, c);
+    test_features(gpu, window, "no scene copies", {.scene_copy = false}, c);
+    test_features(gpu, window, "no particles", {.particles = false}, c);
 
     if (c.failures() == 0) {
         log::info("Self test: presentation passed");

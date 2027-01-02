@@ -88,9 +88,30 @@ std::expected<ShadowMap, std::string> ShadowMap::create(const GpuContext& gpu, P
         return std::unexpected(std::format("Shadow map sizes {} and {} must be from 1 to {}", desc.size,
                                            transmittance_size, properties.limits.maxImageDimension2D));
     }
+    auto shadow_map = create_maps(gpu, desc.size, transmittance_size);
+    if (!shadow_map) {
+        return shadow_map;
+    }
+    auto pipeline = create_shadow_pipeline(gpu, cache, kFormat, "shadow");
+    if (!pipeline) {
+        return std::unexpected(std::move(pipeline.error()));
+    }
+    shadow_map->pipeline_ = std::move(*pipeline);
+    log::info("Shadow map: 2 layers of {}² D32; sun transmittance {}² RGBA8", desc.size, transmittance_size);
+    return shadow_map;
+}
+
+std::expected<ShadowMap, std::string> ShadowMap::create_empty(const GpuContext& gpu)
+{
+    return create_maps(gpu, 1, 1);
+}
+
+std::expected<ShadowMap, std::string> ShadowMap::create_maps(const GpuContext& gpu, std::uint32_t size,
+                                                             std::uint32_t transmittance_size)
+{
     ShadowMap shadow_map;
     auto image = Image::create(gpu, {.format = kFormat,
-                                     .extent = {.width = desc.size, .height = desc.size},
+                                     .extent = {.width = size, .height = size},
                                      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                      .array_layers = ShadowMap::kLayers,
@@ -137,11 +158,6 @@ std::expected<ShadowMap, std::string> ShadowMap::create(const GpuContext& gpu, P
         return std::unexpected(std::move(sampler.error()));
     }
     shadow_map.sampler_ = std::move(*sampler);
-    auto pipeline = create_shadow_pipeline(gpu, cache, kFormat, "shadow");
-    if (!pipeline) {
-        return std::unexpected(std::move(pipeline.error()));
-    }
-    shadow_map.pipeline_ = std::move(*pipeline);
 
     // Valid before the first shadow pass: cleared (no shadows) and readable.
     auto commands = OneShotCommands::begin(gpu);
@@ -164,8 +180,6 @@ std::expected<ShadowMap, std::string> ShadowMap::create(const GpuContext& gpu, P
     if (auto submitted = commands->submit_and_wait(); !submitted) {
         return std::unexpected(std::format("Clearing the shadow map: {}", submitted.error()));
     }
-    log::info("Shadow map: 2 layers of {}² D32, {} filtering; sun transmittance {}² RGBA8", desc.size,
-              linear ? "bilinear" : "point", transmittance_size);
     return shadow_map;
 }
 

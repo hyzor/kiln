@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <format>
 #include <limits>
 #include <span>
 #include <utility>
@@ -38,6 +39,15 @@ void set_full_viewport(VkCommandBuffer cmd, VkExtent2D extent) noexcept
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 }
 
+// Without the features whose needs are off.
+RendererFeatures usable(RendererFeatures features) noexcept
+{
+    features.shadows = features.shadows && features.meshes;
+    features.reflections = features.reflections && features.meshes && features.sky;
+    features.occlusion = features.occlusion && features.meshes;
+    return features;
+}
+
 } // namespace
 
 std::expected<std::unique_ptr<Renderer>, std::string> Renderer::create(GpuContext& gpu, Window& window,
@@ -55,66 +65,86 @@ std::expected<std::unique_ptr<Renderer>, std::string> Renderer::create(GpuContex
 
     std::unique_ptr<Renderer> renderer{new Renderer(gpu, window, std::move(*swapchain))};
     renderer->pipeline_cache_ = std::move(*cache);
+    renderer->features_ = usable(desc.features);
     renderer->taa_samples_ = std::clamp(desc.taa_samples, 1u, kMaxTemporalSamples);
     if (auto slots = renderer->create_frame_slots(); !slots) {
         return std::unexpected(std::move(slots.error()));
     }
-    if (auto pipelines = renderer->create_pipelines(); !pipelines) {
-        return std::unexpected(std::move(pipelines.error()));
+    if (auto tonemap = renderer->create_tonemap_pipeline(); !tonemap) {
+        return std::unexpected(std::move(tonemap.error()));
     }
-    if (renderer->taa_samples_ > 1) {
-        auto temporal = TemporalResolve::create(gpu, renderer->pipeline_cache_, kHdrFormat);
-        if (!temporal) {
-            return std::unexpected(std::move(temporal.error()));
-        }
-        renderer->temporal_ = std::move(*temporal);
-        auto motion = MotionVectorPipelines::create(gpu, renderer->pipeline_cache_, kDepthFormat);
-        if (!motion) {
-            return std::unexpected(std::move(motion.error()));
-        }
-        renderer->motion_ = std::move(*motion);
-        log::info("Temporal anti-aliasing: {} samples", renderer->taa_samples_);
-    } else {
-        log::info("Temporal anti-aliasing: off");
+    if (auto features = renderer->create_features(desc); !features) {
+        return std::unexpected(std::move(features.error()));
     }
-    auto scene_samplers = SceneSamplers::create(gpu);
-    if (!scene_samplers) {
-        return std::unexpected(std::move(scene_samplers.error()));
-    }
-    renderer->scene_samplers_ = std::move(*scene_samplers);
-    auto occlusion = AmbientOcclusion::create(gpu, renderer->pipeline_cache_, kDepthFormat);
-    if (!occlusion) {
-        return std::unexpected(std::move(occlusion.error()));
-    }
-    renderer->occlusion_ = std::move(*occlusion);
     if (auto targets = renderer->create_targets(); !targets) {
         return std::unexpected(std::move(targets.error()));
     }
-    auto meshes = MeshPool::create(gpu, desc.mesh_pool);
-    if (!meshes) {
-        return std::unexpected(std::move(meshes.error()));
-    }
-    renderer->meshes_ = std::move(*meshes);
-    auto environment = Environment::create(gpu, renderer->pipeline_cache_, desc.environment);
-    if (!environment) {
-        return std::unexpected(std::move(environment.error()));
-    }
-    renderer->environment_ = std::move(*environment);
-    auto shadow_map = ShadowMap::create(gpu, renderer->pipeline_cache_, desc.shadow_map);
-    if (!shadow_map) {
-        return std::unexpected(std::move(shadow_map.error()));
-    }
-    renderer->shadow_map_ = std::move(*shadow_map);
-    renderer->shadow_ids_ = renderer->shadow_map_.add_to(renderer->graph_);
-    auto reflection_probe = ReflectionProbe::create(gpu, desc.reflection_probe);
-    if (!reflection_probe) {
-        return std::unexpected(std::move(reflection_probe.error()));
-    }
-    renderer->reflection_probe_ = std::move(*reflection_probe);
     if (auto semaphores = renderer->create_present_semaphores(); !semaphores) {
         return std::unexpected(std::move(semaphores.error()));
     }
     return renderer;
+}
+
+std::expected<void, std::string> Renderer::create_features(const RendererDesc& desc)
+{
+    // Moves a created part into its member, or passes its error on.
+    const auto keep = [](auto& member, auto created) -> std::expected<void, std::string> {
+        if (!created) {
+            return std::unexpected(std::move(created.error()));
+        }
+        member = std::move(*created);
+        return {};
+    };
+    std::expected<void, std::string> done;
+    const auto add = [&](bool wanted, auto&& create) {
+        if (done && wanted) {
+            done = create();
+        }
+    };
+    const bool temporal = taa_samples_ > 1;
+    log::info("Temporal anti-aliasing: {}", temporal ? std::format("{} samples", taa_samples_) : "off");
+    add(features_.sky, [&] {
+        return keep(sky_, create_sky_pipeline(gpu_, pipeline_cache_, kHdrFormat, kDepthFormat, "sky"));
+    });
+    add(features_.meshes, [&] {
+        return keep(lit_, create_lit_pipelines(gpu_, pipeline_cache_, kHdrFormat, kDepthFormat, "lit"));
+    });
+    add(features_.particles, [&] {
+        return keep(particles_, create_particle_pipeline(gpu_, pipeline_cache_, kHdrFormat, kDepthFormat, "particles"));
+    });
+    add(temporal, [&] { return keep(temporal_, TemporalResolve::create(gpu_, pipeline_cache_, kHdrFormat)); });
+    add(temporal && features_.meshes,
+        [&] { return keep(motion_, MotionVectorPipelines::create(gpu_, pipeline_cache_, kDepthFormat)); });
+    add(features_.scene_copy || features_.occlusion,
+        [&] { return keep(scene_samplers_, SceneSamplers::create(gpu_)); });
+    add(features_.occlusion,
+        [&] { return keep(occlusion_, AmbientOcclusion::create(gpu_, pipeline_cache_, kDepthFormat)); });
+    add(features_.meshes, [&] { return keep(meshes_, MeshPool::create(gpu_, desc.mesh_pool)); });
+    add(features_.meshes,
+        [&] { return keep(environment_, Environment::create(gpu_, pipeline_cache_, desc.environment)); });
+    add(features_.meshes, [&] {
+        auto created = keep(shadow_map_, features_.shadows ? ShadowMap::create(gpu_, pipeline_cache_, desc.shadow_map)
+                                                           : ShadowMap::create_empty(gpu_));
+        if (created) {
+            shadow_ids_ = shadow_map_.add_to(graph_);
+        }
+        return created;
+    });
+    add(features_.reflections,
+        [&] { return keep(reflection_probe_, ReflectionProbe::create(gpu_, desc.reflection_probe)); });
+    return done;
+}
+
+std::expected<std::uint32_t, std::string> Renderer::add_material(const MaterialDesc& desc)
+{
+    if (!features_.meshes) {
+        return std::unexpected(std::format("material '{}': the renderer was created without meshes", desc.debug_name));
+    }
+    MaterialDesc material = desc;
+    if (!features_.shadows) {
+        material.sun_transmittance_shader = {}; // drawn into the shadow maps only
+    }
+    return add_lit_material(gpu_, pipeline_cache_, lit_, material);
 }
 
 Renderer::Renderer(GpuContext& gpu, Window& window, Swapchain swapchain) noexcept
@@ -187,14 +217,16 @@ std::expected<void, std::string> Renderer::create_frame_slots()
             return std::unexpected(std::move(frame_data.error()));
         }
         slot.frame_data = std::move(*frame_data);
-        auto particles = Buffer::create(gpu_, {.size = VkDeviceSize{kMaxParticleSprites} * sizeof(ParticleSprite),
-                                               .usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                               .memory = MemoryUsage::Dynamic,
-                                               .debug_name = "particles"});
-        if (!particles) {
-            return std::unexpected(std::move(particles.error()));
+        if (features_.particles) {
+            auto particles = Buffer::create(gpu_, {.size = VkDeviceSize{kMaxParticleSprites} * sizeof(ParticleSprite),
+                                                   .usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                                   .memory = MemoryUsage::Dynamic,
+                                                   .debug_name = "particles"});
+            if (!particles) {
+                return std::unexpected(std::move(particles.error()));
+            }
+            slot.particles = std::move(*particles);
         }
-        slot.particles = std::move(*particles);
 
         auto timer = PassTimer::create(gpu_);
         if (!timer) {
@@ -205,7 +237,7 @@ std::expected<void, std::string> Renderer::create_frame_slots()
     return {};
 }
 
-std::expected<void, std::string> Renderer::create_pipelines()
+std::expected<void, std::string> Renderer::create_tonemap_pipeline()
 {
     KILN_PROFILE_ZONE();
     auto vertex = ShaderModule::load(gpu_, "fullscreen.vert");
@@ -244,37 +276,6 @@ std::expected<void, std::string> Renderer::create_pipelines()
     }
     tonemap_ = std::move(*tonemap);
     tonemap_format_ = format;
-    return create_sky_pipeline();
-}
-
-std::expected<void, std::string> Renderer::create_sky_pipeline()
-{
-    if (sky_.pipeline) {
-        return {}; // renders into the HDR target, whose format never changes
-    }
-    auto sky = kiln::create_sky_pipeline(gpu_, pipeline_cache_, kHdrFormat, kDepthFormat, "sky");
-    if (!sky) {
-        return std::unexpected(std::move(sky.error()));
-    }
-    sky_ = std::move(*sky);
-    return create_lit_pipeline();
-}
-
-std::expected<void, std::string> Renderer::create_lit_pipeline()
-{
-    if (!lit_.materials.empty()) {
-        return {}; // renders into the HDR and depth targets, whose formats never change
-    }
-    auto lit = create_lit_pipelines(gpu_, pipeline_cache_, kHdrFormat, kDepthFormat, "lit");
-    if (!lit) {
-        return std::unexpected(std::move(lit.error()));
-    }
-    lit_ = std::move(*lit);
-    auto particles = create_particle_pipeline(gpu_, pipeline_cache_, kHdrFormat, kDepthFormat, "particles");
-    if (!particles) {
-        return std::unexpected(std::move(particles.error()));
-    }
-    particles_ = std::move(*particles);
     return {};
 }
 
@@ -300,24 +301,34 @@ std::expected<void, std::string> Renderer::create_targets()
     if (!depth) {
         return std::unexpected(std::move(depth.error()));
     }
-    auto scene_color = Image::create(gpu_, {.format = kHdrFormat,
-                                            .extent = extent,
-                                            .usage = kSceneColorCopyUsage,
-                                            .debug_name = "scene color copy"});
-    if (!scene_color) {
-        return std::unexpected(std::move(scene_color.error()));
+    Image scene_color;
+    Image scene_depth;
+    if (features_.scene_copy) {
+        auto color_copy = Image::create(gpu_, {.format = kHdrFormat,
+                                               .extent = extent,
+                                               .usage = kSceneColorCopyUsage,
+                                               .debug_name = "scene color copy"});
+        if (!color_copy) {
+            return std::unexpected(std::move(color_copy.error()));
+        }
+        scene_color = std::move(*color_copy);
+        auto depth_copy = Image::create(gpu_, {.format = kDepthFormat,
+                                               .extent = extent,
+                                               .usage = kSceneDepthCopyUsage,
+                                               .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+                                               .debug_name = "scene depth copy"});
+        if (!depth_copy) {
+            return std::unexpected(std::move(depth_copy.error()));
+        }
+        scene_depth = std::move(*depth_copy);
     }
-    auto scene_depth = Image::create(gpu_, {.format = kDepthFormat,
-                                            .extent = extent,
-                                            .usage = kSceneDepthCopyUsage,
-                                            .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
-                                            .debug_name = "scene depth copy"});
-    if (!scene_depth) {
-        return std::unexpected(std::move(scene_depth.error()));
-    }
-    auto occlusion_images = AmbientOcclusionImages::create(gpu_, extent);
-    if (!occlusion_images) {
-        return std::unexpected(std::move(occlusion_images.error()));
+    AmbientOcclusionImages occlusion_images;
+    if (features_.occlusion) {
+        auto images = AmbientOcclusionImages::create(gpu_, extent);
+        if (!images) {
+            return std::unexpected(std::move(images.error()));
+        }
+        occlusion_images = std::move(*images);
     }
     std::array<Image, 2> history;
     std::array<Image, 2> motion;
@@ -331,6 +342,9 @@ std::expected<void, std::string> Renderer::create_targets()
                 return std::unexpected(std::move(image.error()));
             }
             history[i] = std::move(*image);
+            if (!features_.meshes) {
+                continue; // nothing with a motion of its own is drawn
+            }
             auto motion_image = Image::create(gpu_, {.format = kMotionVectorFormat,
                                                      .extent = extent,
                                                      .usage = kMotionVectorUsage,
@@ -343,9 +357,9 @@ std::expected<void, std::string> Renderer::create_targets()
     }
     hdr_ = std::move(*hdr);
     depth_ = std::move(*depth);
-    scene_color_ = std::move(*scene_color);
-    scene_depth_ = std::move(*scene_depth);
-    occlusion_images_ = std::move(*occlusion_images);
+    scene_color_ = std::move(scene_color);
+    scene_depth_ = std::move(scene_depth);
+    occlusion_images_ = std::move(occlusion_images);
     history_ = std::move(history);
     motion_images_ = std::move(motion);
     graph_.bind(hdr_id_, hdr_);
@@ -362,7 +376,8 @@ std::expected<void, std::string> Renderer::create_targets()
     history_write_ = 0;
     history_valid_ = false;
     previous_motion_drawn_ = false;
-    log::debug("Render targets: {}x{} HDR RGBA16F + D32 + scene color and depth copies", extent.width, extent.height);
+    log::debug("Render targets: {}x{} HDR RGBA16F + D32{}", extent.width, extent.height,
+               features_.scene_copy ? " + scene color and depth copies" : "");
     return {};
 }
 
@@ -413,6 +428,7 @@ bool Renderer::recreate_swapchain()
     scene_depth_ = {};
     occlusion_images_ = {};
     history_ = {};
+    motion_images_ = {};
     if (auto rebuilt = swapchain_.recreate(size); !rebuilt) {
         log::error("{}", rebuilt.error());
         return false;
@@ -423,10 +439,10 @@ bool Renderer::recreate_swapchain()
         return false;
     }
     if (swapchain_.format() != tonemap_format_) { // rare: the surface now offers a different sRGB format
-        if (auto pipelines = create_pipelines(); !pipelines) {
+        if (auto tonemap = create_tonemap_pipeline(); !tonemap) {
             // Retrying wouldn't help (missing shader, out of memory): stop, so the game exits with an error (A-018).
-            log::error("{}", pipelines.error());
-            fail("Recreating pipelines for the new swapchain format", VK_ERROR_INITIALIZATION_FAILED);
+            log::error("{}", tonemap.error());
+            fail("Recreating the tonemap pipeline for the new swapchain format", VK_ERROR_INITIALIZATION_FAILED);
             return false;
         }
     }
@@ -694,6 +710,10 @@ void Renderer::draw_shadows(const Frame& frame, std::span<const MeshDraw> draws)
     KILN_ASSERT(!in_scene_ && !scene_recorded_ && !shadows_recorded_ && !probe_recorded_ && !occlusion_recorded_,
                 "draw_shadows must come once, before the probe capture, the ambient occlusion and begin_scene");
     KILN_ASSERT(frame_data_written_ || failed_, "draw_shadows before set_frame_data");
+    KILN_ASSERT(features_.shadows, "draw_shadows with shadows off");
+    if (!features_.shadows) {
+        return;
+    }
     if (!frame_data_written_) {
         return; // the write failed: the renderer has stopped, and the shader would read stale data
     }
@@ -718,7 +738,9 @@ bool Renderer::capture_reflection_probe(const Frame& frame, std::span<const Mesh
     KILN_ASSERT(!in_scene_ && !scene_recorded_ && !probe_recorded_ && !occlusion_recorded_,
                 "capture_reflection_probe must come once, before the ambient occlusion and begin_scene");
     KILN_ASSERT(frame_data_written_ || failed_, "capture_reflection_probe before set_frame_data");
-    if (!frame_data_written_ || in_scene_ || scene_recorded_ || probe_recorded_ || occlusion_recorded_) {
+    KILN_ASSERT(features_.reflections, "capture_reflection_probe with reflections off");
+    if (!features_.reflections || !frame_data_written_ || in_scene_ || scene_recorded_ || probe_recorded_ ||
+        occlusion_recorded_) {
         return false;
     }
     graph_.begin_pass(frame.cmd, "probe capture",
@@ -751,7 +773,8 @@ void Renderer::draw_ambient_occlusion(const Frame& frame, std::span<const MeshDr
     KILN_ASSERT(!in_scene_ && !scene_recorded_ && !occlusion_recorded_,
                 "draw_ambient_occlusion must come once, before begin_scene");
     KILN_ASSERT(frame_data_written_ || failed_, "draw_ambient_occlusion before set_frame_data");
-    if (!frame_data_written_ || in_scene_ || scene_recorded_ || occlusion_recorded_) {
+    KILN_ASSERT(features_.occlusion, "draw_ambient_occlusion with occlusion off");
+    if (!features_.occlusion || !frame_data_written_ || in_scene_ || scene_recorded_ || occlusion_recorded_) {
         return;
     }
     record_ambient_occlusion(frame.cmd, graph_, occlusion_,
@@ -834,7 +857,8 @@ void Renderer::draw_sky(const Frame& frame) noexcept
 {
     KILN_ASSERT(in_scene_, "draw_sky outside begin_scene/end_scene");
     KILN_ASSERT(frame_data_written_ || failed_, "draw_sky before set_frame_data");
-    if (!frame_data_written_) {
+    KILN_ASSERT(features_.sky, "draw_sky with the sky off");
+    if (!features_.sky || !frame_data_written_) {
         return; // the write failed: the renderer has stopped, and the shader would read stale data
     }
     record_sky(frame.cmd, sky_, frame.frame_data);
@@ -844,7 +868,8 @@ void Renderer::draw_meshes(const Frame& frame, std::span<const MeshDraw> draws) 
 {
     KILN_ASSERT(in_scene_, "draw_meshes outside begin_scene/end_scene");
     KILN_ASSERT(frame_data_written_ || failed_, "draw_meshes before set_frame_data");
-    if (draws.empty() || !frame_data_written_) {
+    KILN_ASSERT(features_.meshes || draws.empty(), "draw_meshes with meshes off");
+    if (!features_.meshes || draws.empty() || !frame_data_written_) {
         return;
     }
     // Binding 7: the latest probe capture, or the environment specular cube before the first one. Whether
@@ -867,7 +892,8 @@ void Renderer::capture_scene_color(const Frame& frame) noexcept
 {
     KILN_ASSERT(in_scene_ && scene_pass_ == MaterialPass::Opaque,
                 "capture_scene_color: at most once per frame, between begin_scene/end_scene");
-    if (!in_scene_ || scene_pass_ != MaterialPass::Opaque) {
+    KILN_ASSERT(features_.scene_copy, "capture_scene_color with the scene copies off");
+    if (!features_.scene_copy || !in_scene_ || scene_pass_ != MaterialPass::Opaque) {
         return;
     }
     graph_.mark(frame.cmd, kScene); // inside the rendering pass: the opaque scene ends here
@@ -887,8 +913,8 @@ void Renderer::draw_motion_vectors(const Frame& frame, std::span<const MeshDraw>
         return;
     }
     motion_recorded_ = true;
-    if (taa_samples_ <= 1 || !frame_data_written_) {
-        return; // no resolve to use it, or no frame data to project with (the renderer has stopped)
+    if (taa_samples_ <= 1 || !features_.meshes || !frame_data_written_) {
+        return; // no resolve to use it, nothing that moves, or no frame data to project with (the renderer has stopped)
     }
     motion_drawn_ = record_motion_vectors(frame.cmd, graph_, motion_, meshes_, motion_ids_[history_write_], depth_id_,
                                           frame.frame_data, draws);
@@ -897,6 +923,10 @@ void Renderer::draw_motion_vectors(const Frame& frame, std::span<const MeshDraw>
 void Renderer::draw_particles([[maybe_unused]] const Frame& frame, std::span<const ParticleSprite> sprites) noexcept
 {
     KILN_ASSERT(scene_recorded_ && !in_scene_, "draw_particles: between end_scene and end_frame");
+    KILN_ASSERT(features_.particles || sprites.empty(), "draw_particles with particles off");
+    if (!features_.particles) {
+        return;
+    }
     const std::size_t count = std::min<std::size_t>(sprites.size(), kMaxParticleSprites - particle_count_);
     if (count == 0 || !frame_data_written_) {
         return;
