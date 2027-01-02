@@ -14,6 +14,7 @@
 #include "kiln/render/motion_vectors.hpp"
 #include "kiln/render/pipeline.hpp"
 #include "kiln/render/reflection_probe.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/scene_color.hpp"
 #include "kiln/render/shadow.hpp"
 #include "kiln/render/sky_draw.hpp"
@@ -105,6 +106,11 @@ void test_motion_vectors(const GpuContext& gpu, Checker& c)
         return;
     }
 
+    RenderGraph graph;
+    const ImageId motion_id = graph.add_image("self-test motion vectors");
+    const ImageId depth_id = graph.add_image("self-test depth");
+    graph.bind(motion_id, *motion);
+
     const Camera camera{.position = {0.0f, 0.0f, 5.0f}};
     const FrameData still = make_frame_data(camera, 1.0f, SunLight{}, 0.0f);
 
@@ -121,15 +127,13 @@ void test_motion_vectors(const GpuContext& gpu, Checker& c)
             record_mesh_draws(cmd, r.pipelines, r.pool, r.environment, r.shadow_map, r.frame_data.device_address(),
                               draws);
             vkCmdEndRendering(cmd);
-            recorded = record_motion_vectors(cmd, *pipelines, r.pool, *motion, r.depth,
+            graph.bind(depth_id, r.depth, testing::state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
+            recorded = record_motion_vectors(cmd, graph, *pipelines, r.pool, motion_id, depth_id,
                                              r.frame_data.device_address(), draws);
             if (!recorded) {
                 return;
             }
-            testing::test_barrier(cmd, motion->handle(), VK_IMAGE_ASPECT_COLOR_BIT,
-                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE,
-                                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            graph.begin_pass(cmd, "readback", std::array{ImageAccess{motion_id, ImageUse::CopyFrom}});
             const VkBufferImageCopy region{
                 .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
                 .imageExtent = {.width = kSize, .height = kSize, .depth = 1},
@@ -377,7 +381,7 @@ void test_motion_vectors(const GpuContext& gpu, Checker& c)
         const std::array draws{box({0.0f, 0.0f, 0.0f}, glm::vec3{0.8f}, false, glm::mat4{1.0f}, 0)};
         auto one_shot = OneShotCommands::begin(gpu);
         if (c.expect(one_shot, "one-shot command buffer begun")) {
-            const bool recorded = record_motion_vectors(one_shot->cmd(), *pipelines, r.pool, *motion, r.depth,
+            const bool recorded = record_motion_vectors(one_shot->cmd(), graph, *pipelines, r.pool, motion_id, depth_id,
                                                         r.frame_data.device_address(), draws);
             c.expect(one_shot->submit_and_wait(), "empty command buffer submitted");
             c.check(!recorded && !has_dynamic_draws(draws), "a list without dynamic draws records no motion pass");

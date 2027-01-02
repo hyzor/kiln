@@ -6,17 +6,28 @@
 #include "kiln/platform/events.hpp"
 #include "kiln/platform/keyboard.hpp"
 #include "kiln/platform/window.hpp"
+#include "kiln/procgen/box.hpp"
 #include "kiln/render/camera.hpp"
 #include "kiln/render/gpu_context.hpp"
+#include "kiln/render/mesh_draw.hpp"
+#include "kiln/render/particles.hpp"
 #include "kiln/render/renderer.hpp"
 #include "kiln/render/test_support.hpp"
+#include "kiln/render/upload.hpp"
+#include "kiln/render/vulkan.hpp"
+
+#include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <format>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
 
@@ -77,6 +88,125 @@ bool wait_until_ready(Renderer& renderer, Window& window, Keyboard& keyboard, Cl
         std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
     return false;
+}
+
+// The passes a frame may leave out, as bits of a combination.
+constexpr std::uint32_t kWithShadows = 1;
+constexpr std::uint32_t kWithOcclusion = 2;
+constexpr std::uint32_t kWithSceneCopy = 4;
+constexpr std::uint32_t kWithMotion = 8;
+constexpr std::uint32_t kWithParticles = 16;
+constexpr std::uint32_t kWithOverlay = 32;
+constexpr std::uint32_t kCombinations = 64;
+
+// An overlay that fills the image with pure red.
+void fill_red(void* user, VkCommandBuffer cmd) noexcept
+{
+    const VkClearAttachment red{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                .clearValue = {.color = {.float32 = {1.0f, 0.0f, 0.0f, 1.0f}}}};
+    const VkClearRect all{.rect = {.extent = *static_cast<const VkExtent2D*>(user)}, .layerCount = 1};
+    vkCmdClearAttachments(cmd, 1, &red, 1, &all);
+}
+
+// Whether the middle of a captured image is the overlay's red.
+bool is_red(const CapturedImage& image)
+{
+    const std::size_t at = (std::size_t{image.height} / 2 * image.width + image.width / 2) * 4;
+    const auto red = std::to_integer<int>(image.pixels[at + (image.bgra ? 2 : 0)]);
+    const auto green = std::to_integer<int>(image.pixels[at + 1]);
+    return red == 255 && green == 0;
+}
+
+// Frames with every combination of optional passes, a screenshot of each (before the overlays in every other one) and a
+// swapchain rebuild halfway. That each leaves the images as the next one needs them is checked by the validation layers
+// (the run's summary must be clean); here, that the screenshot shows what it should and only recorded passes take time.
+void test_pass_combinations(GpuContext& gpu, Window& window, std::uint32_t taa_samples, Checker& c)
+{
+    auto created = Renderer::create(gpu, window, {.present_mode = PresentMode::Mailbox, .taa_samples = taa_samples});
+    std::unique_ptr<Renderer>* renderer_ptr = c.expect(created, "renderer created");
+    if (renderer_ptr == nullptr) {
+        return;
+    }
+    Renderer& renderer = **renderer_ptr;
+    UploadBatch upload{gpu};
+    auto mesh = renderer.meshes().add(upload, procgen::box(glm::vec3{1.0f}));
+    auto uploaded = upload.submit();
+    if (!c.expect(mesh, "box mesh added") || !c.expect(uploaded, "box mesh uploaded")) {
+        return;
+    }
+    const std::array draws{MeshDraw{.mesh = *mesh, .dynamic = true}};
+    const std::array particles{ParticleSprite{.position = {0.0f, 2.0f, 0.0f}, .size = 0.2f, .color = glm::vec4{1.0f}}};
+    const Camera camera{.position = {0.0f, 0.0f, 5.0f}};
+
+    std::uint32_t drawn = 0;
+    std::uint32_t captures = 0;
+    std::uint32_t wrong_captures = 0;
+    std::uint32_t timed = 0;
+    std::uint32_t wrong_times = 0;
+    const bool can_capture = renderer.request_capture();
+    const auto before_overlays = [](std::uint32_t combination) { return combination % 2 == 1; };
+    const auto collect = [&] {
+        if (const auto image = renderer.take_capture()) {
+            const auto of = static_cast<std::uint32_t>(image->tag);
+            ++captures;
+            wrong_captures += is_red(*image) != ((of & kWithOverlay) != 0 && !before_overlays(of)) ? 1u : 0u;
+        }
+        if (const auto times = renderer.take_gpu_times()) {
+            const auto has = [&](std::uint32_t pass) { return (times->tag & pass) != 0; };
+            const auto zero = [&](std::size_t pass) { return times->passes[pass] == 0.0; };
+            ++timed;
+            const bool wrong = (!has(kWithShadows) && !zero(0)) || !zero(1) || (!has(kWithOcclusion) && !zero(2)) ||
+                               (!has(kWithSceneCopy) && !zero(4)) || (!has(kWithParticles) && !zero(5)) ||
+                               (!has(kWithOverlay) && !zero(7));
+            wrong_times += wrong ? 1u : 0u;
+        }
+    };
+    for (std::uint32_t i = 0; i < kCombinations; ++i) {
+        if (i == kCombinations / 2) {
+            renderer.request_swapchain_rebuild();
+        }
+        if (can_capture) {
+            (void)renderer.request_capture(before_overlays(i) ? CaptureStage::BeforeOverlays : CaptureStage::Final);
+        }
+        auto frame = renderer.begin_frame(i);
+        if (!frame) {
+            break;
+        }
+        const auto with = [&](std::uint32_t pass) { return (i & pass) != 0; };
+        const float aspect = static_cast<float>(frame->extent.width) / static_cast<float>(frame->extent.height);
+        renderer.set_frame_data(*frame, make_frame_data(camera, aspect, SunLight{}, 0.0f));
+        if (with(kWithShadows)) {
+            renderer.draw_shadows(*frame, draws);
+        }
+        if (with(kWithOcclusion)) {
+            renderer.draw_ambient_occlusion(*frame, draws);
+        }
+        renderer.begin_scene(*frame, glm::vec4{0.1f, 0.2f, 0.3f, 1.0f});
+        renderer.draw_meshes(*frame, draws);
+        if (with(kWithSceneCopy)) {
+            renderer.capture_scene_color(*frame);
+        }
+        renderer.end_scene(*frame);
+        if (with(kWithMotion)) {
+            renderer.draw_motion_vectors(*frame, draws);
+        }
+        if (with(kWithParticles)) {
+            renderer.draw_particles(*frame, particles);
+        }
+        const std::array overlays{OverlayDraw{.record = fill_red, .user = &frame->extent}};
+        renderer.end_frame(*frame, std::span{overlays}.first(with(kWithOverlay) ? 1 : 0));
+        if (renderer.failed()) {
+            break;
+        }
+        ++drawn;
+        collect();
+    }
+    c.check(drawn == kCombinations, std::format("{} of {} combinations of passes drawn, {} TAA sample(s)", drawn,
+                                                kCombinations, taa_samples));
+    c.check(!can_capture || (captures + Renderer::kFramesInFlight >= kCombinations && wrong_captures == 0),
+            std::format("{} screenshots show the overlay only when taken after it ({} wrong)", captures, wrong_captures));
+    c.check(gpu.timestamp_valid_bits() == 0 || (timed > 0 && wrong_times == 0),
+            std::format("a pass that didn't run takes no time ({} of {} frames wrong)", wrong_times, timed));
 }
 
 } // namespace
@@ -140,6 +270,10 @@ bool run_presentation_self_test(GpuContext& gpu, Window& window)
     renderer.drop_held_images();
     c.check(!renderer.failed() && !renderer.holds_early_image(), "an early-acquired image is given back at shutdown");
     created = std::unexpected(std::string{"destroyed"});
+
+    log::info("Self test: every combination of passes");
+    test_pass_combinations(gpu, window, 1, c);
+    test_pass_combinations(gpu, window, 4, c);
 
     if (c.failures() == 0) {
         log::info("Self test: presentation passed");

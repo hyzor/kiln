@@ -15,51 +15,27 @@
 namespace kiln {
 namespace {
 
-// Timestamps: frame start, after the shadow pass, after the probe capture, after the ambient occlusion, after
-// the scene (opaque) pass, after the transparent pass, after the temporal resolve, after the particles, after the
-// tonemap pass, after the overlays.
-constexpr std::uint32_t kTimestampCount = 10;
+// The groups passes are timed in: indices into Renderer::kGpuPassNames.
+constexpr std::uint32_t kShadow = 0;
+constexpr std::uint32_t kProbe = 1;
+constexpr std::uint32_t kOcclusion = 2;
+constexpr std::uint32_t kScene = 3;
+constexpr std::uint32_t kTransparent = 4;
+constexpr std::uint32_t kParticles = 5;
+constexpr std::uint32_t kTonemap = 6;
+constexpr std::uint32_t kOverlay = 7;
+static_assert(Renderer::kGpuPassNames.size() == kOverlay + 1);
+static_assert(Renderer::kGpuPassNames[kParticles] == "particles" && Renderer::kGpuPassNames[kOverlay] == "overlay");
 
-struct Transition {
-    VkImage image = VK_NULL_HANDLE;
-    VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED;
-    VkImageLayout to = VK_IMAGE_LAYOUT_UNDEFINED;
-    VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_NONE;
-    VkAccessFlags2 src_access = VK_ACCESS_2_NONE;
-    VkPipelineStageFlags2 dst_stage = VK_PIPELINE_STAGE_2_NONE;
-    VkAccessFlags2 dst_access = VK_ACCESS_2_NONE;
-    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-};
-
-constexpr VkImageMemoryBarrier2 to_barrier(const Transition& t) noexcept
+// The viewport and scissor for drawing over a whole target.
+void set_full_viewport(VkCommandBuffer cmd, VkExtent2D extent) noexcept
 {
-    return {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = t.src_stage,
-        .srcAccessMask = t.src_access,
-        .dstStageMask = t.dst_stage,
-        .dstAccessMask = t.dst_access,
-        .oldLayout = t.from,
-        .newLayout = t.to,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = t.image,
-        .subresourceRange = {.aspectMask = t.aspect, .levelCount = 1, .layerCount = 1},
-    };
-}
-
-// Records all transitions in one barrier command.
-template <std::size_t N>
-void transition_images(VkCommandBuffer cmd, const std::array<Transition, N>& transitions) noexcept
-{
-    std::array<VkImageMemoryBarrier2, N> barriers{};
-    std::ranges::transform(transitions, barriers.begin(), to_barrier);
-    const VkDependencyInfo dependency{
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = static_cast<std::uint32_t>(N),
-        .pImageMemoryBarriers = barriers.data(),
-    };
-    vkCmdPipelineBarrier2(cmd, &dependency);
+    const VkViewport viewport{.width = static_cast<float>(extent.width),
+                              .height = static_cast<float>(extent.height),
+                              .maxDepth = 1.0f};
+    const VkRect2D scissor{.extent = extent};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
 }
 
 } // namespace
@@ -141,11 +117,8 @@ std::expected<std::unique_ptr<Renderer>, std::string> Renderer::create(GpuContex
 }
 
 Renderer::Renderer(GpuContext& gpu, Window& window, Swapchain swapchain) noexcept
-    : gpu_{gpu}, window_{window}, swapchain_{std::move(swapchain)},
-      timestamp_period_ns_{static_cast<double>(gpu.timestamp_period())}
+    : gpu_{gpu}, window_{window}, swapchain_{std::move(swapchain)}
 {
-    const std::uint32_t bits = gpu.timestamp_valid_bits();
-    timestamp_mask_ = bits >= 64 ? ~0ull : (bits == 0 ? 0ull : (1ull << bits) - 1ull);
 }
 
 Renderer::~Renderer()
@@ -164,7 +137,6 @@ Renderer::~Renderer()
     }
     destroy_present_semaphores();
     for (FrameSlot& slot : slots_) {
-        vkDestroyQueryPool(device, slot.timestamps, nullptr);
         vkDestroySemaphore(device, slot.image_acquired, nullptr);
         vkDestroyFence(device, slot.in_flight, nullptr);
         vkDestroyCommandPool(device, slot.pool, nullptr);
@@ -223,17 +195,11 @@ std::expected<void, std::string> Renderer::create_frame_slots()
         }
         slot.particles = std::move(*particles);
 
-        if (timestamp_mask_ != 0) {
-            const VkQueryPoolCreateInfo query_info{
-                .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-                .queryType = VK_QUERY_TYPE_TIMESTAMP,
-                .queryCount = kTimestampCount,
-            };
-            if (const VkResult r = vkCreateQueryPool(device, &query_info, nullptr, &slot.timestamps);
-                r != VK_SUCCESS) {
-                return std::unexpected(vk_error("vkCreateQueryPool", r));
-            }
+        auto timer = PassTimer::create(gpu_);
+        if (!timer) {
+            return std::unexpected(std::move(timer.error()));
         }
+        slot.timer = std::move(*timer);
     }
     return {};
 }
@@ -381,6 +347,12 @@ std::expected<void, std::string> Renderer::create_targets()
     occlusion_images_ = std::move(*occlusion_images);
     history_ = std::move(history);
     motion_images_ = std::move(motion);
+    graph_.bind(hdr_id_, hdr_);
+    graph_.bind(depth_id_, depth_);
+    for (std::size_t i = 0; i < history_.size(); ++i) {
+        graph_.bind(history_ids_[i], history_[i]);
+        graph_.bind(motion_ids_[i], motion_images_[i]);
+    }
     // New images hold nothing: the first resolve writes one without reading the other.
     history_write_ = 0;
     history_valid_ = false;
@@ -550,29 +522,13 @@ void Renderer::fail(std::string_view what, VkResult result) noexcept
     failed_ = true;
 }
 
-void Renderer::read_timestamps(FrameSlot& slot) noexcept
+void Renderer::read_gpu_times(FrameSlot& slot) noexcept
 {
-    if (!slot.timestamps_written) {
-        return;
+    GpuFrameTimes times{.tag = slot.tag};
+    if (const std::optional<double> total = slot.timer.read(times.passes)) { // the slot's fence has signalled
+        times.total = *total;
+        last_gpu_times_ = times;
     }
-    // The slot's fence has signalled, so results are available without waiting.
-    std::array<std::uint64_t, kTimestampCount> ticks{};
-    const VkResult result =
-        vkGetQueryPoolResults(gpu_.device(), slot.timestamps, 0, kTimestampCount, sizeof(ticks), ticks.data(),
-                              sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
-    if (result == VK_SUCCESS) {
-        const auto seconds = [&](std::size_t from, std::size_t to) {
-            const std::uint64_t elapsed =
-                ((ticks[to] & timestamp_mask_) - (ticks[from] & timestamp_mask_)) & timestamp_mask_;
-            return static_cast<double>(elapsed) * timestamp_period_ns_ * 1e-9;
-        };
-        last_gpu_times_ = GpuFrameTimes{.total = seconds(0, 9),
-                                        .passes = {seconds(0, 1), seconds(1, 2), seconds(2, 3), seconds(3, 4),
-                                                   seconds(4, 5), seconds(6, 7), seconds(5, 6) + seconds(7, 8),
-                                                   seconds(8, 9)},
-                                        .tag = slot.tag};
-    }
-    slot.timestamps_written = false;
 }
 
 void Renderer::read_capture(FrameSlot& slot)
@@ -626,35 +582,16 @@ bool Renderer::create_capture_buffer(const Frame& frame, FrameSlot& slot)
     return true;
 }
 
-void Renderer::record_capture(const Frame& frame, const FrameSlot& slot, CaptureStage stage) noexcept
+void Renderer::record_capture(const Frame& frame, const FrameSlot& slot) noexcept
 {
-    const VkImage image = swapchain_.images()[frame.image_index];
-    transition_images(frame.cmd, std::array{
-        Transition{.image = image,
-                   .from = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   .to = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   .src_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   .src_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                   .dst_stage = VK_PIPELINE_STAGE_2_COPY_BIT,
-                   .dst_access = VK_ACCESS_2_TRANSFER_READ_BIT},
-    });
+    graph_.begin_pass(frame.cmd, "capture", std::array{ImageAccess{swapchain_id_, ImageUse::CopyFrom}});
     const VkBufferImageCopy region{
         .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
         .imageExtent = {.width = frame.extent.width, .height = frame.extent.height, .depth = 1},
     };
-    vkCmdCopyImageToBuffer(frame.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.capture.handle(), 1, &region);
-    // The image goes on to the overlays or to presentation; the copy's writes are made visible to the host for
-    // read_capture().
-    const bool overlays_next = stage == CaptureStage::BeforeOverlays;
-    const VkImageMemoryBarrier2 onwards = to_barrier(Transition{
-        .image = image,
-        .from = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        .to = overlays_next ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-        .src_stage = VK_PIPELINE_STAGE_2_COPY_BIT,
-        .src_access = VK_ACCESS_2_NONE,
-        .dst_stage = overlays_next ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_NONE,
-        .dst_access = overlays_next ? VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-                                    : VK_ACCESS_2_NONE});
+    vkCmdCopyImageToBuffer(frame.cmd, graph_.image(swapchain_id_).handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           slot.capture.handle(), 1, &region);
+    // Makes the copy visible to the host for read_capture(); the graph has no buffers.
     const VkMemoryBarrier2 to_host{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -666,18 +603,8 @@ void Renderer::record_capture(const Frame& frame, const FrameSlot& slot, Capture
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .memoryBarrierCount = 1,
         .pMemoryBarriers = &to_host,
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &onwards,
     };
     vkCmdPipelineBarrier2(frame.cmd, &dependency);
-}
-
-void Renderer::write_timestamp(VkCommandBuffer cmd, std::uint32_t query) noexcept
-{
-    const VkQueryPool pool = slots_[slot_index_].timestamps;
-    if (pool != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, query);
-    }
 }
 
 std::optional<Frame> Renderer::begin_frame(std::uint64_t tag)
@@ -704,7 +631,7 @@ std::optional<Frame> Renderer::begin_frame(std::uint64_t tag)
             return std::nullopt;
         }
     }
-    read_timestamps(slot);
+    read_gpu_times(slot);
     read_capture(slot);
 
     std::uint32_t image_index = 0;
@@ -740,36 +667,11 @@ std::optional<Frame> Renderer::begin_frame(std::uint64_t tag)
     vkBeginCommandBuffer(slot.cmd, &begin_info);
 
     slot.tag = tag;
-    if (slot.timestamps != VK_NULL_HANDLE) {
-        vkCmdResetQueryPool(slot.cmd, slot.timestamps, 0, kTimestampCount);
-        write_timestamp(slot.cmd, 0);
-        slot.timestamps_written = true;
-    }
-
-    // The HDR and depth targets are shared by all frames in flight. These barriers wait for the previous frame's
-    // use of them on the queue (scene writes, tonemap reads, transparent materials sampling depth), then discard the
-    // old contents (UNDEFINED). The scene color copy waits for its previous readers in record_scene_color_capture().
-    transition_images(slot.cmd, std::array{
-        Transition{.image = hdr_.handle(),
-                   .from = VK_IMAGE_LAYOUT_UNDEFINED,
-                   .to = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   .src_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                   .src_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                   .dst_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   .dst_access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT},
-        Transition{.image = depth_.handle(),
-                   .from = VK_IMAGE_LAYOUT_UNDEFINED,
-                   .to = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                   .src_stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                   .src_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                   .dst_stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                   .dst_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                   .aspect = VK_IMAGE_ASPECT_DEPTH_BIT},
-    });
+    graph_.begin_timing(slot.cmd, slot.timer);
+    // Here rather than in begin_scene(), as the ambient occlusion draws into the depth target before it.
+    graph_.begin_pass(slot.cmd, "scene targets",
+                      std::array{ImageAccess{hdr_id_, ImageUse::ColorTarget, Contents::Discard},
+                                 ImageAccess{depth_id_, ImageUse::DepthTarget, Contents::Discard}});
 
     scene_recorded_ = false;
     scene_pass_ = MaterialPass::Opaque;
@@ -788,32 +690,29 @@ std::optional<Frame> Renderer::begin_frame(std::uint64_t tag)
 
 void Renderer::draw_shadows(const Frame& frame, std::span<const MeshDraw> draws) noexcept
 {
-    KILN_ASSERT(!in_scene_ && !scene_recorded_ && !shadows_recorded_, "draw_shadows must come once, before begin_scene");
+    KILN_ASSERT(!in_scene_ && !scene_recorded_ && !shadows_recorded_ && !probe_recorded_ && !occlusion_recorded_,
+                "draw_shadows must come once, before the probe capture, the ambient occlusion and begin_scene");
     KILN_ASSERT(frame_data_written_ || failed_, "draw_shadows before set_frame_data");
     if (!frame_data_written_) {
         return; // the write failed: the renderer has stopped, and the shader would read stale data
     }
     record_shadow_pass(frame.cmd, shadow_map_, lit_, meshes_, frame.frame_data, draws);
-    write_timestamp(frame.cmd, 1);
+    graph_.mark(frame.cmd, kShadow);
     shadows_recorded_ = true;
 }
 
 bool Renderer::capture_reflection_probe(const Frame& frame, std::span<const MeshDraw> draws,
                                         glm::vec3 position) noexcept
 {
-    KILN_ASSERT(!in_scene_ && !scene_recorded_ && !probe_recorded_,
-                "capture_reflection_probe must come once, before begin_scene");
+    KILN_ASSERT(!in_scene_ && !scene_recorded_ && !probe_recorded_ && !occlusion_recorded_,
+                "capture_reflection_probe must come once, before the ambient occlusion and begin_scene");
     KILN_ASSERT(frame_data_written_ || failed_, "capture_reflection_probe before set_frame_data");
-    if (!frame_data_written_ || in_scene_ || scene_recorded_ || probe_recorded_) {
+    if (!frame_data_written_ || in_scene_ || scene_recorded_ || probe_recorded_ || occlusion_recorded_) {
         return false;
-    }
-    if (!shadows_recorded_) {
-        write_timestamp(frame.cmd, 1); // no shadow pass this frame: it takes no time
-        shadows_recorded_ = true;
     }
     if (!record_reflection_probe_capture(frame.cmd, reflection_probe_, lit_, meshes_, environment_, shadow_map_,
                                          sky_, frame_data_, position, draws, slot_index_)) {
-        return false; // skipped: begin_scene() writes the probe timestamp, and the capture may be retried
+        return false; // skipped: nothing was recorded, and the capture may be retried
     }
     // The main view samples the capture just recorded (draw_meshes binds it), so its frame data must carry this
     // capture's anchor with enabled set, whatever the caller set for the previous cube. Capturing is not set here:
@@ -824,11 +723,11 @@ bool Renderer::capture_reflection_probe(const Frame& frame, std::span<const Mesh
         r != VK_SUCCESS) {
         // Publication failed: the renderer has stopped (fail()), and reporting success would let the caller
         // clear its forced-recapture state for a capture the main view never sampled from its anchor.
-        // Report failure like a skipped capture; begin_scene() writes the probe timestamp.
+        // Report failure like a skipped capture.
         fail("frame data write", r);
         return false;
     }
-    write_timestamp(frame.cmd, 2);
+    graph_.mark(frame.cmd, kProbe);
     probe_recorded_ = true;
     return true;
 }
@@ -841,16 +740,8 @@ void Renderer::draw_ambient_occlusion(const Frame& frame, std::span<const MeshDr
     if (!frame_data_written_ || in_scene_ || scene_recorded_ || occlusion_recorded_) {
         return;
     }
-    if (!shadows_recorded_) {
-        write_timestamp(frame.cmd, 1); // no shadow pass this frame: it takes no time
-        shadows_recorded_ = true;
-    }
-    if (!probe_recorded_) {
-        write_timestamp(frame.cmd, 2); // no probe capture this frame: it takes no time
-        probe_recorded_ = true;
-    }
     record_ambient_occlusion(frame.cmd, occlusion_, occlusion_images_, depth_, lit_, meshes_, frame.frame_data, draws);
-    write_timestamp(frame.cmd, 3);
+    graph_.mark(frame.cmd, kOcclusion);
     occlusion_recorded_ = true;
     // Tells the scene's shaders to read it. Rewriting the mapped buffer before submission is safe, as in
     // capture_reflection_probe(), whose own views have copies of the frame data without the flag.
@@ -864,15 +755,6 @@ void Renderer::draw_ambient_occlusion(const Frame& frame, std::span<const MeshDr
 void Renderer::begin_scene(const Frame& frame, const glm::vec4& clear_color) noexcept
 {
     KILN_ASSERT(!in_scene_ && !scene_recorded_, "begin_scene called twice in one frame");
-    if (!shadows_recorded_) {
-        write_timestamp(frame.cmd, 1); // no shadow pass this frame: it takes no time
-    }
-    if (!probe_recorded_) {
-        write_timestamp(frame.cmd, 2); // no probe capture this frame: it takes no time
-    }
-    if (!occlusion_recorded_) {
-        write_timestamp(frame.cmd, 3); // no ambient occlusion this frame: it takes no time
-    }
     const VkRenderingAttachmentInfo color{
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = hdr_.view(),
@@ -899,12 +781,7 @@ void Renderer::begin_scene(const Frame& frame, const glm::vec4& clear_color) noe
         .pDepthAttachment = &depth,
     };
     vkCmdBeginRendering(frame.cmd, &rendering);
-    const VkViewport viewport{.width = static_cast<float>(frame.extent.width),
-                              .height = static_cast<float>(frame.extent.height),
-                              .maxDepth = 1.0f};
-    const VkRect2D scissor{.extent = frame.extent};
-    vkCmdSetViewport(frame.cmd, 0, 1, &viewport);
-    vkCmdSetScissor(frame.cmd, 0, 1, &scissor);
+    set_full_viewport(frame.cmd, frame.extent);
     in_scene_ = true;
 }
 
@@ -912,10 +789,7 @@ void Renderer::end_scene(const Frame& frame) noexcept
 {
     KILN_ASSERT(in_scene_, "end_scene without begin_scene");
     vkCmdEndRendering(frame.cmd);
-    if (scene_pass_ == MaterialPass::Opaque) {
-        write_timestamp(frame.cmd, 4); // no capture this frame: the transparent pass takes no time
-    }
-    write_timestamp(frame.cmd, 5);
+    graph_.mark(frame.cmd, scene_pass_ == MaterialPass::Opaque ? kScene : kTransparent);
     in_scene_ = false;
     scene_recorded_ = true;
 }
@@ -974,7 +848,7 @@ void Renderer::capture_scene_color(const Frame& frame) noexcept
     if (!in_scene_ || scene_pass_ != MaterialPass::Opaque) {
         return;
     }
-    write_timestamp(frame.cmd, 4); // inside the rendering pass: the opaque scene ends here
+    graph_.mark(frame.cmd, kScene); // inside the rendering pass: the opaque scene ends here
     record_scene_color_capture(frame.cmd, hdr_, depth_, scene_color_, scene_depth_);
     scene_pass_ = MaterialPass::Transparent;
 }
@@ -990,7 +864,7 @@ void Renderer::draw_motion_vectors(const Frame& frame, std::span<const MeshDraw>
     if (taa_samples_ <= 1 || !frame_data_written_) {
         return; // no resolve to use it, or no frame data to project with (the renderer has stopped)
     }
-    motion_drawn_ = record_motion_vectors(frame.cmd, motion_, meshes_, motion_images_[history_write_], depth_,
+    motion_drawn_ = record_motion_vectors(frame.cmd, graph_, motion_, meshes_, motion_ids_[history_write_], depth_id_,
                                           frame.frame_data, draws);
 }
 
@@ -1011,68 +885,28 @@ void Renderer::draw_particles([[maybe_unused]] const Frame& frame, std::span<con
     particle_count_ += static_cast<std::uint32_t>(count);
 }
 
-const Image& Renderer::record_particle_pass(const Frame& frame, const Image* resolved) noexcept
+ImageId Renderer::record_particle_pass(const Frame& frame, ImageId scene) noexcept
 {
     if (particle_count_ == 0) {
-        return resolved != nullptr ? *resolved : hdr_;
+        return scene;
     }
-    if (resolved != nullptr) {
+    if (scene != hdr_id_) {
         // The resolve has read the HDR target, so its contents can go.
-        transition_images(frame.cmd, std::array{
-            Transition{.image = resolved->handle(),
-                       .from = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                       .to = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       .src_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                       .src_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                       .dst_stage = VK_PIPELINE_STAGE_2_COPY_BIT,
-                       .dst_access = VK_ACCESS_2_TRANSFER_READ_BIT},
-            Transition{.image = hdr_.handle(),
-                       .from = VK_IMAGE_LAYOUT_UNDEFINED,
-                       .to = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       .src_stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                       .dst_stage = VK_PIPELINE_STAGE_2_COPY_BIT,
-                       .dst_access = VK_ACCESS_2_TRANSFER_WRITE_BIT},
-        });
+        graph_.begin_pass(frame.cmd, "particle background",
+                          std::array{ImageAccess{scene, ImageUse::CopyFrom},
+                                     ImageAccess{hdr_id_, ImageUse::CopyTo, Contents::Discard}});
         const VkImageSubresourceLayers layers{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1};
         const VkImageCopy region{
             .srcSubresource = layers,
             .dstSubresource = layers,
             .extent = {.width = frame.extent.width, .height = frame.extent.height, .depth = 1},
         };
-        vkCmdCopyImage(frame.cmd, resolved->handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, hdr_.handle(),
+        vkCmdCopyImage(frame.cmd, graph_.image(scene).handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, hdr_.handle(),
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        // The history is left as the tonemap leaves it, for the next resolve to read.
-        transition_images(frame.cmd, std::array{
-            Transition{.image = resolved->handle(),
-                       .from = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       .to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       .src_stage = VK_PIPELINE_STAGE_2_COPY_BIT,
-                       .dst_stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                       .dst_access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        });
     }
-    // The scene's colour or its copy → blending; its depth, written by the scene and maybe read by the resolve → testing.
-    transition_images(frame.cmd, std::array{
-        Transition{.image = hdr_.handle(),
-                   .from = resolved != nullptr ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-                                               : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   .to = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   .src_stage = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   .src_access = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                   .dst_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   .dst_access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT},
-        Transition{.image = depth_.handle(),
-                   .from = resolved != nullptr ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                               : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                   .to = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                   .src_stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                   .src_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                   .dst_stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                   .dst_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
-                   .aspect = VK_IMAGE_ASPECT_DEPTH_BIT},
-    });
+    graph_.begin_pass(frame.cmd, "particles",
+                      std::array{ImageAccess{hdr_id_, ImageUse::ColorTarget},
+                                 ImageAccess{depth_id_, ImageUse::DepthTest}});
     const VkRenderingAttachmentInfo color{
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = hdr_.view(),
@@ -1096,43 +930,23 @@ const Image& Renderer::record_particle_pass(const Frame& frame, const Image* res
         .pDepthAttachment = &depth,
     };
     vkCmdBeginRendering(frame.cmd, &rendering);
-    const VkViewport viewport{.width = static_cast<float>(frame.extent.width),
-                              .height = static_cast<float>(frame.extent.height),
-                              .maxDepth = 1.0f};
-    const VkRect2D scissor{.extent = frame.extent};
-    vkCmdSetViewport(frame.cmd, 0, 1, &viewport);
-    vkCmdSetScissor(frame.cmd, 0, 1, &scissor);
+    set_full_viewport(frame.cmd, frame.extent);
     record_particles(frame.cmd, particles_, frame.frame_data, slots_[slot_index_].particles.device_address(),
                      particle_count_, frame.extent.height);
     vkCmdEndRendering(frame.cmd);
-    return hdr_;
+    graph_.mark(frame.cmd, kParticles);
+    return hdr_id_;
 }
 
-void Renderer::record_tonemap(const Frame& frame, const Image& source) noexcept
+void Renderer::record_tonemap(const Frame& frame, ImageId source) noexcept
 {
-    const VkImage image = swapchain_.images()[frame.image_index];
-    // Source (HDR or the resolved history): attachment writes → fragment shader reads. Swapchain image: the acquire
-    // semaphore is waited on at COLOR_ATTACHMENT_OUTPUT, so its layout change chains after it.
-    transition_images(frame.cmd, std::array{
-        Transition{.image = source.handle(),
-                   .from = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   .to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                   .src_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   .src_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                   .dst_stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                   .dst_access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        Transition{.image = image,
-                   .from = VK_IMAGE_LAYOUT_UNDEFINED,
-                   .to = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   .src_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   .src_access = VK_ACCESS_2_NONE,
-                   .dst_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   .dst_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT},
-    });
+    graph_.begin_pass(frame.cmd, "tonemap",
+                      std::array{ImageAccess{source, ImageUse::Sampled},
+                                 ImageAccess{swapchain_id_, ImageUse::ColorTarget, Contents::Discard}});
 
     const VkRenderingAttachmentInfo attachment{
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = swapchain_.image_views()[frame.image_index],
+        .imageView = graph_.image(swapchain_id_).view,
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, // the fullscreen triangle covers every pixel
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -1145,15 +959,10 @@ void Renderer::record_tonemap(const Frame& frame, const Image& source) noexcept
         .pColorAttachments = &attachment,
     };
     vkCmdBeginRendering(frame.cmd, &rendering);
-    const VkViewport viewport{.width = static_cast<float>(frame.extent.width),
-                              .height = static_cast<float>(frame.extent.height),
-                              .maxDepth = 1.0f};
-    const VkRect2D scissor{.extent = frame.extent};
-    vkCmdSetViewport(frame.cmd, 0, 1, &viewport);
-    vkCmdSetScissor(frame.cmd, 0, 1, &scissor);
+    set_full_viewport(frame.cmd, frame.extent);
     vkCmdBindPipeline(frame.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tonemap_.handle());
 
-    const VkDescriptorImageInfo hdr_info{.imageView = source.view(),
+    const VkDescriptorImageInfo hdr_info{.imageView = graph_.image(source).view,
                                          .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkWriteDescriptorSet write{
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1167,29 +976,18 @@ void Renderer::record_tonemap(const Frame& frame, const Image& source) noexcept
                        sizeof(exposure_), &exposure_);
     vkCmdDraw(frame.cmd, 3, 1, 0, 0);
     vkCmdEndRendering(frame.cmd);
-    write_timestamp(frame.cmd, 8);
+    graph_.mark(frame.cmd, kTonemap);
 }
 
 void Renderer::record_overlays(const Frame& frame, std::span<const OverlayDraw> overlays) noexcept
 {
     if (overlays.empty()) {
-        write_timestamp(frame.cmd, 9); // no overlay this frame: it takes no time
         return;
     }
-    // The tonemap's writes to the swapchain image come before the overlays blend over them.
-    const VkImage image = swapchain_.images()[frame.image_index];
-    transition_images(frame.cmd, std::array{
-        Transition{.image = image,
-                   .from = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   .to = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   .src_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   .src_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                   .dst_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   .dst_access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT},
-    });
+    graph_.begin_pass(frame.cmd, "overlays", std::array{ImageAccess{swapchain_id_, ImageUse::ColorTarget}});
     const VkRenderingAttachmentInfo attachment{
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = swapchain_.image_views()[frame.image_index],
+        .imageView = graph_.image(swapchain_id_).view,
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -1202,19 +1000,14 @@ void Renderer::record_overlays(const Frame& frame, std::span<const OverlayDraw> 
         .pColorAttachments = &attachment,
     };
     vkCmdBeginRendering(frame.cmd, &rendering);
-    const VkViewport viewport{.width = static_cast<float>(frame.extent.width),
-                              .height = static_cast<float>(frame.extent.height),
-                              .maxDepth = 1.0f};
-    const VkRect2D scissor{.extent = frame.extent};
     for (const OverlayDraw& overlay : overlays) {
         if (overlay.record != nullptr) {
-            vkCmdSetViewport(frame.cmd, 0, 1, &viewport); // each overlay starts from the documented state
-            vkCmdSetScissor(frame.cmd, 0, 1, &scissor);
+            set_full_viewport(frame.cmd, frame.extent); // each overlay starts from the documented state
             overlay.record(overlay.user, frame.cmd);
         }
     }
     vkCmdEndRendering(frame.cmd);
-    write_timestamp(frame.cmd, 9);
+    graph_.mark(frame.cmd, kOverlay);
 }
 
 void Renderer::end_frame(const Frame& frame, std::span<const OverlayDraw> overlays)
@@ -1223,47 +1016,42 @@ void Renderer::end_frame(const Frame& frame, std::span<const OverlayDraw> overla
     FrameSlot& slot = slots_[slot_index_];
 
     KILN_ASSERT(scene_recorded_ && !in_scene_, "end_frame needs a complete begin_scene/end_scene pass");
+    ImageId image = hdr_id_;
     if (taa_samples_ > 1) {
-        // Timed with the tonemap pass (the delta to --samples 1 is the resolve).
-        const Image& output = history_[history_write_];
-        const Image& history = history_[history_write_ ^ 1u];
+        const std::uint32_t previous = history_write_ ^ 1u;
         // Without this frame's data (its write failed: the renderer has stopped) the reprojection would be stale.
         const bool reproject = history_valid_ && frame_data_written_;
-        record_temporal_resolve(frame.cmd, temporal_, hdr_, depth_, history, output, frame.frame_data,
-                                reproject ? temporal_history_weight(taa_samples_) : 0.0f,
-                                motion_drawn_ ? &motion_images_[history_write_] : nullptr,
-                                previous_motion_drawn_ ? &motion_images_[history_write_ ^ 1u] : nullptr);
-        write_timestamp(frame.cmd, 6);
-        const Image& image = record_particle_pass(frame, &output);
-        write_timestamp(frame.cmd, 7);
-        record_tonemap(frame, image);
-        history_write_ ^= 1u;
+        record_temporal_resolve(frame.cmd, graph_, temporal_,
+                                {.color = hdr_id_,
+                                 .depth = depth_id_,
+                                 .history = reproject ? history_ids_[previous] : kNoImage,
+                                 .output = history_ids_[history_write_],
+                                 .motion = motion_drawn_ ? motion_ids_[history_write_] : kNoImage,
+                                 .previous_motion = previous_motion_drawn_ ? motion_ids_[previous] : kNoImage},
+                                frame.frame_data, temporal_history_weight(taa_samples_));
+        graph_.mark(frame.cmd, kTonemap); // the delta to --samples 1 is the resolve
+        image = history_ids_[history_write_];
+        history_write_ = previous;
         history_valid_ = true;
         previous_motion_drawn_ = motion_drawn_;
-    } else {
-        write_timestamp(frame.cmd, 6); // no resolve: it takes no time
-        const Image& image = record_particle_pass(frame, nullptr);
-        write_timestamp(frame.cmd, 7);
-        record_tonemap(frame, image);
     }
+    image = record_particle_pass(frame, image);
+    // The submit waits for the image's acquire semaphore at the color attachment stage; its contents don't matter.
+    graph_.bind(swapchain_id_,
+                {.handle = swapchain_.images()[frame.image_index],
+                 .view = swapchain_.image_views()[frame.image_index],
+                 .extent = frame.extent},
+                {.write_stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT});
+    record_tonemap(frame, image);
     const bool capture = create_capture_buffer(frame, slot);
     if (capture && capture_stage_ == CaptureStage::BeforeOverlays) {
-        record_capture(frame, slot, CaptureStage::BeforeOverlays);
+        record_capture(frame, slot);
     }
     record_overlays(frame, overlays);
     if (capture && capture_stage_ == CaptureStage::Final) {
-        record_capture(frame, slot, CaptureStage::Final);
-    } else {
-        transition_images(frame.cmd, std::array{
-            Transition{.image = swapchain_.images()[frame.image_index],
-                       .from = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                       .to = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                       .src_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                       .src_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                       .dst_stage = VK_PIPELINE_STAGE_2_NONE,
-                       .dst_access = VK_ACCESS_2_NONE},
-        });
+        record_capture(frame, slot);
     }
+    graph_.begin_pass(frame.cmd, "present", std::array{ImageAccess{swapchain_id_, ImageUse::Present}});
     vkEndCommandBuffer(frame.cmd);
 
     const VkSemaphore render_finished = render_finished_[frame.image_index];

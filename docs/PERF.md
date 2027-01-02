@@ -12,4 +12,11 @@ only SDL's audio off); the first row is the Release build that was there before 
 |---|---|---|---|---|
 | 2027-01-02 | `falling-boxes`, before the split | 5,544,096 | 1,749,612 | every part |
 | 2027-01-02 | `minimal` | 4,379,976 | 1,335,076 | core and render only; its 20 shaders: 189,756, compressed 34,300 |
-| 2027-01-02 | `minimal`, SDL without render, GPU and camera | 3,741,888 | 1,147,548 | what is built now |
+| 2027-01-02 | `minimal`, SDL without render, GPU and camera | 3,741,888 | 1,147,548 | |
+| 2027-01-02 | `minimal`, with the render graph | 3,744,288 | 1,150,060 | step 1, 1.1 and 1.2 |
+
+## GPU time
+
+| Date | What | Machine and settings | Before | After | Notes |
+|---|---|---|---|---|---|
+| 2027-01-02 | The passes after the scene on the render graph | Radeon 780M, RADV 26.3; Taw's `--benchmark`, Release, 1920x1080 | 12.067 ms | 12.077 ms | Mean GPU time of its six views, 4 runs each in the order old, new, new, old, new, old, old, new after one run to warm up. A first try, always old before new, showed +2.2 %: the laptop was still warming up |

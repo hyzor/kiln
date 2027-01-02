@@ -110,6 +110,7 @@ kiln_add_part(render SOURCES
     src/render/particles.cpp
     src/render/pipeline.cpp
     src/render/reflection_probe.cpp
+    src/render/render_graph.cpp
     src/render/renderer.cpp
     src/render/scene_color.cpp
     src/render/scene_draws.cpp

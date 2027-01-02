@@ -14,6 +14,7 @@
 #include "kiln/render/motion_vectors.hpp"
 #include "kiln/render/pipeline.hpp"
 #include "kiln/render/reflection_probe.hpp"
+#include "kiln/render/render_graph.hpp"
 #include "kiln/render/scene_color.hpp"
 #include "kiln/render/scene_draws.hpp"
 #include "kiln/render/shadow.hpp"
@@ -239,23 +240,28 @@ void test_temporal_resolve(const GpuContext& gpu, Checker& c)
                                   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-            record_temporal_resolve(cmd, *resolve, source, *depth, history, *output, frame_data->device_address(),
-                                    history_weight);
-            testing::test_barrier(cmd, output->handle(), VK_IMAGE_ASPECT_COLOR_BIT,
-                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
-                                  VK_ACCESS_2_TRANSFER_READ_BIT);
+            RenderGraph graph;
+            const ImageId color_id = graph.add_image("color");
+            const ImageId depth_id = graph.add_image("depth");
+            const ImageId history_id = graph.add_image("history");
+            const ImageId output_id = graph.add_image("output");
+            graph.bind(color_id, source, testing::state_after(ImageUse::ColorTarget));
+            graph.bind(depth_id, *depth, testing::state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
+            graph.bind(history_id, history, testing::state_after(ImageUse::Sampled));
+            graph.bind(output_id, *output);
+            // An image that is both the input and the history is read once, as the color.
+            const bool same_image = &history == &source;
+            record_temporal_resolve(cmd, graph, *resolve,
+                                    {.color = color_id, .depth = depth_id,
+                                     .history = same_image ? color_id : history_weight > 0.0f ? history_id : kNoImage,
+                                     .output = output_id},
+                                    frame_data->device_address(), history_weight);
+            graph.begin_pass(cmd, "readback", std::array{ImageAccess{output_id, ImageUse::CopyFrom}});
             const VkBufferImageCopy region{
                 .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
                 .imageExtent = {.width = kWidth, .height = kHeight, .depth = 1},
             };
             vkCmdCopyImageToBuffer(cmd, output->handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &region);
-            // The output is a history image again for the next run: readable, as the tonemap would leave it.
-            testing::test_barrier(cmd, output->handle(), VK_IMAGE_ASPECT_COLOR_BIT,
-                                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_NONE,
-                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE);
         };
         const std::vector<std::byte> result = read_back(gpu, c, kPixels * 4 * sizeof(std::uint16_t), record);
         if (result.size() != kPixels * 4 * sizeof(std::uint16_t)) {
@@ -497,14 +503,26 @@ void test_temporal_resolve_motion(const GpuContext& gpu, Checker& c)
                                   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-            record_temporal_resolve(cmd, *resolve, *color, *depth, *history, *output, frame_data->device_address(),
-                                    weight, now_drawn ? &*motion : nullptr,
-                                    before_drawn ? &*previous_motion : nullptr);
-            testing::test_barrier(cmd, output->handle(), VK_IMAGE_ASPECT_COLOR_BIT,
-                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
-                                  VK_ACCESS_2_TRANSFER_READ_BIT);
+            RenderGraph graph;
+            const TemporalResolveImages images{.color = graph.add_image("color"),
+                                               .depth = graph.add_image("depth"),
+                                               .history = graph.add_image("history"),
+                                               .output = graph.add_image("output"),
+                                               .motion = now_drawn ? graph.add_image("motion") : kNoImage,
+                                               .previous_motion =
+                                                   before_drawn ? graph.add_image("previous motion") : kNoImage};
+            graph.bind(images.color, *color, testing::state_after(ImageUse::ColorTarget));
+            graph.bind(images.depth, *depth, testing::state_after(ImageUse::DepthTarget, VK_IMAGE_ASPECT_DEPTH_BIT));
+            graph.bind(images.history, *history, testing::state_after(ImageUse::Sampled));
+            graph.bind(images.output, *output);
+            if (now_drawn) {
+                graph.bind(images.motion, *motion, testing::state_after(ImageUse::Sampled));
+            }
+            if (before_drawn) {
+                graph.bind(images.previous_motion, *previous_motion, testing::state_after(ImageUse::Sampled));
+            }
+            record_temporal_resolve(cmd, graph, *resolve, images, frame_data->device_address(), weight);
+            graph.begin_pass(cmd, "readback", std::array{ImageAccess{images.output, ImageUse::CopyFrom}});
             const VkBufferImageCopy region{
                 .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
                 .imageExtent = {.width = kWidth, .height = kHeight, .depth = 1},

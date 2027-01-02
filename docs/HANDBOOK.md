@@ -16,3 +16,9 @@ was tried with on a branch.
 **Decision:** `kiln::core` and `kiln::render` are always built; `physics`, `audio`, `ui` and `debug_ui` can be off, and then the libraries only they need aren't
 downloaded. `kiln::kiln` is all of them. Turned down: plugins and virtual interfaces, which cost in hot paths for a choice nobody makes at run time.
 **Limit:** 64 KB demos are out of reach: SDL, the Vulkan setup and the C++ runtime are over 1 MB compressed (PERF.md).
+
+## K-003 · 2027-01-02 · The render graph works barriers out while recording
+**Decision:** `RenderGraph` keeps each image's state (layout, last write, reads since) across frames; a pass names how it uses its images, and the graph records
+the barriers just before it. Which passes run differs from frame to frame, so a graph compiled ahead would need a version for each combination.
+The renderer's calls stay; turned down: passes as callbacks, which would rewrite how programs draw to gain reordering that nothing needs yet.
+**Limits, on purpose:** whole images only, no buffers, no memory shared between images (only 2 of about 115 MB at 1080p could be today), one queue.

@@ -16,6 +16,7 @@ using testing::Checker;
 
 void core_tests(const GpuContext& gpu, Checker& c);
 void gpu_tests(const GpuContext& gpu, Checker& c);
+void graph_tests(const GpuContext& gpu, Checker& c);
 void meshes_tests(const GpuContext& gpu, Checker& c);
 void camera_tests(const GpuContext& gpu, Checker& c);
 void taa_tests(const GpuContext& gpu, Checker& c);

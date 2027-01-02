@@ -6,17 +6,17 @@ generated visual demos, and [Taw](https://github.com/hyzor/taw) is a first-class
 > **Live document.** Status markers: ✅ done · 🚧 in progress · ⏳ planned. Decisions and findings are in [HANDBOOK.md](HANDBOOK.md), measurements in
 > [PERF.md](PERF.md). What was done before 2027-01-02 is in [Taw's plan history](https://github.com/hyzor/taw/blob/main/docs/plan-history.md).
 
-**Now:** first Taw has to switch to the submodule (its plan, step 23.2d); then step 1, the render graph.
+**Now:** step 1, the render graph (plan below, approved 2027-01-02): 1.1 and 1.2 are done, 1.3 is next.
 
 ## Approach
-- **A small render graph:** a pass names the images and buffers it reads and writes; the graph places the barriers, shares memory between short-lived
-  images and times each pass. Built once and again on resize or a settings change, so a frame allocates nothing. The existing passes move onto it, and a
-  program adds its own. Without it every new technique adds barriers by hand to `renderer.cpp`.
+- **A small render graph:** a pass names the images and buffers it reads and writes; the graph places the barriers and times each pass. Its passes are
+  declared once, so a frame allocates nothing. The existing passes move onto it, and a program adds its own (step 2). Without it every new technique adds
+  barriers by hand to `renderer.cpp`.
 - **Passes are optional:** one that isn't asked for creates no pipeline, image or shader file.
 - **Techniques come when a demo needs them,** each with its GPU cost in PERF.md and a switch. Ray tracing stays optional: Kiln must run without it.
 
 ## Steps
-- 1 ⏳ **The render graph,** with the existing passes on it. *Done when* Taw's benchmark views look the same, its GPU times are within the noise, and
+- 1 🚧 **The render graph,** with the existing passes on it (plan below). *Done when* Taw's benchmark views look the same, its GPU times are within the noise, and
   there are no validation messages or allocations per frame.
 - 2 ⏳ **Passes of a program's own, and optional passes.** Fullscreen and compute passes, and shaders reloaded when saved (development builds only).
   *Done when* `minimal` draws a raymarched scene that hides and is hidden by a mesh, and creates none of the unused passes.
@@ -29,6 +29,48 @@ generated visual demos, and [Taw](https://github.com/hyzor/taw) is a first-class
 - 5 ⏳ **Skeletal animation:** joints, poses blended and made in code (walk cycles, inverse kinematics), skinned on the GPU, with motion vectors for TAA.
   *Done when* a generated creature walks through a scene.
 - 6 ⏳ **Physics in the demos,** on `kiln::physics`: many bodies drawn instanced, then ragdolls on step 5's skeletons.
+
+### Step 1 in detail: the render graph
+**Today** seven files in `src/render/` each have their own barrier helper, and every barrier spells out what came before it. That knowledge is spread out: the
+particle pass must know whether the resolve ran to name the depth image's layout, and a new pass means re-checking its neighbours.
+
+**Approach:**
+- **The graph knows each image's state** (layout, last write, reads since), and keeps it from frame to frame. A pass says what it does with an image:
+  `ColorTarget`, `DepthTarget`, `DepthTest`, `Sampled`, `CopyFrom`, `CopyTo`, `Present`, and whether the old contents can go. One table turns a use into layout,
+  stages and access, and the graph records one barrier command before the pass.
+- **Worked out while recording, not ahead of time.** The probe, the scene copy, motion vectors, particles and screenshots only run in some frames, so barriers
+  fixed in advance would need a version for each combination. Looking up a few images per pass costs next to nothing and can't go stale.
+- **The renderer's calls stay as they are** (`draw_shadows()`, `begin_scene()`, ...), each now running its passes through the graph, so Taw only moves its pin.
+  Turned down: callbacks for every pass. That would rewrite how Taw draws, to gain reordering that nothing needs yet.
+- **Timing belongs to the graph,** which replaces the numbered timestamps and the "this pass didn't run" bookkeeping. The eight names stay, so that Taw's
+  benchmark and the older rows in PERF.md remain comparable.
+- **Frames in flight and the two history images** need nothing special: an image's state outlives the frame, and the history swap picks which image a pass names.
+
+**Left by hand:** barriers outside a frame (uploads, the environment, creation), and the probe's own faces and mip levels. The graph sees the probe's cube as
+one image, sampled before and after its pass.
+
+**Not in this step:**
+- **Sharing memory between images.** At 1080p the screen-size images take about 115 MB, and only the 2 MB half-size occlusion image could share with
+  another. It comes with the first technique that needs several short-lived images (bloom, step 3). Not creating the images of unused passes (step 2) saves far more: about 63 MB
+  without TAA.
+- Reordering passes, a second GPU queue, and passes of a program's own (step 2).
+
+**Steps,** each leaving everything working:
+- 1.1 ✅ done (2027-01-02) **The graph and its tests.** `render_graph.hpp/.cpp`. Working out the barriers is a function without a GPU, so its tests compare them directly: write
+  then read, read then write, two reads in a row (no second barrier), discarded contents, a skipped pass, the next frame, swapped history. Reading an image nobody wrote is an assertion.
+- 1.2 ✅ done (2027-01-02) **The passes after the scene:** resolve, motion vectors, particles, tonemap, overlays, screenshots, present. The first PR: 1.1 and 1.2.
+- 1.3 ⏳ **The passes up to the scene:** shadows, occlusion, the probe's outside, the opaque scene, its copy and the transparent pass. The barrier helpers go. The second PR.
+- 1.4 ⏳ **Taw moves its pin,** after its benchmark views and GPU times are compared.
+
+**Checks,** besides the verify wrapper (synchronization validation is on in Debug):
+- Each of Taw's benchmark views, old against new, differs no more than two runs of the same build do; several runs of each, as the views vary.
+- GPU times, old and new run in turns on the laptop: total within 2 %. CPU time for recording a frame doesn't grow measurably, and a frame still allocates nothing.
+- Resizing, minimizing, TAA off, no occlusion, no particles, and screenshots with and without overlays, each run once.
+- `minimal`'s size goes in PERF.md.
+
+**Risks:** a barrier that is too weak can look right on one GPU, so the tests compare exact barriers, and lavapipe and the laptop's GPU both run with synchronization
+validation. One that is too strong only shows as time, hence the 2 % limit. The tests that call passes directly (motion vectors, resolve, shadows, occlusion,
+scene copy) have to go through the graph too.
 
 **Where the demos live:** in `demos/`, so an engine change and the demo that needs it are one PR.
 

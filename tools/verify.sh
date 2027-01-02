@@ -64,7 +64,7 @@ for preset in "${presets[@]}"; do
         && cmake --build --preset "$preset" 2>&1 | progress "$logs/build-$preset.log"; then
         pass "$preset builds without warnings"
     else
-        fail "$preset build (full logs: $logs/{configure,build}-$preset.log; no build log when configuring failed)"
+        fail "$preset build (full logs: $logs/configure-$preset.log and, if it got that far, $logs/build-$preset.log)"
         grep -isE "error|warning:" "$logs/build-$preset.log" "$logs/configure-$preset.log" | grep -v "_deps/" | head -40
     fi
 done

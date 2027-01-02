@@ -37,6 +37,7 @@ bool render_topic(kiln::GpuContext& gpu, kiln::Window& /*window*/)
 constexpr std::array kTopics{
     Topic{.name = "core", .run = render_topic<kiln::render_tests::core_tests>},
     Topic{.name = "gpu", .run = render_topic<kiln::render_tests::gpu_tests>},
+    Topic{.name = "graph", .run = render_topic<kiln::render_tests::graph_tests>},
     Topic{.name = "meshes", .run = render_topic<kiln::render_tests::meshes_tests>},
     Topic{.name = "camera", .run = render_topic<kiln::render_tests::camera_tests>},
     Topic{.name = "taa", .run = render_topic<kiln::render_tests::taa_tests>},
