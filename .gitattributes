@@ -1,0 +1,13 @@
+# LF working trees on every OS: a Windows checkout with core.autocrlf=true must not rewrite
+# scripts, shaders or sources. The index stores LF; the working tree is LF too.
+* text=auto eol=lf
+
+# Binary assets stay binary.
+# BEGIN SHARED: gitattributes-core source=DevNotes/_shared/scaffolding/gitattributes-core.txt
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.spv binary
+*.wav binary
+# END SHARED: gitattributes-core
