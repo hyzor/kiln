@@ -540,6 +540,9 @@ jobs:
         run: |
           cmake --workflow --preset windows-minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($library in 'joltphysics', 'stb', 'imgui') {
+            if (Test-Path "build/windows-minimal/_deps/$library-src") { throw "windows-minimal fetched $library" }
+          }
 
       - name: Check the compiler cache was used
         if: env.RUN_CODE == 'true'

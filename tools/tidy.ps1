@@ -46,7 +46,8 @@ if (-not (Test-NativeOk)) { [Console]::Error.WriteLine("tidy: configuring $Prese
 # sanitizer_support.cpp overrides libc symbols on purpose and is excluded.
 $filterPattern = '^' + [regex]::Escape(($PWD.Path -replace '\\', '/')) + '/(src|tests|examples)/.*\.cpp$'
 $changedFiles = $null
-$expected = 1
+# Every source on disk: one that CMake doesn't know would otherwise go unchecked.
+$expected = @(Get-ChildItem src, tests, examples -Recurse -Filter *.cpp -File).Count
 if ($Changed) {
     # A failing git diff (e.g. no origin/main) must not look like "nothing changed".
     $changedFiles = git diff --name-only --diff-filter=d origin/main -- src include tests examples

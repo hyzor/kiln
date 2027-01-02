@@ -53,18 +53,19 @@ fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; failures=$((failures + 1)); }
 # Without it a slow step looks stuck: the output is otherwise shown only when something fails.
 progress() { tee "$1" | awk '/^\[[0-9]*00\/[0-9]+\]/ { print "  " $1; fflush() } /[0-9]+\/[0-9]+ Test +#/ { print "  " $0; fflush() }'; }
 
-# Force the checks on: a build directory configured earlier with them disabled would otherwise keep the cached
-# values, and a build without sanitizers would "pass" the sanitizer check.
+# Force the checks, the tests and every part on: a build directory configured earlier without them would otherwise keep the
+# cached values, and a build without sanitizers or tests would "pass".
+all_parts=(-DKILN_PHYSICS=ON -DKILN_AUDIO=ON -DKILN_UI=ON -DKILN_DEBUG_UI=ON -DKILN_BUILD_TESTS=ON -DKILN_BUILD_EXAMPLES=ON)
 for preset in "${presets[@]}"; do
     echo "== Build $preset"
     if cmake --preset "$preset" -DKILN_SANITIZE=ON -DKILN_WARNINGS_AS_ERRORS=ON -DKILN_TRACK_ALLOCATIONS=ON \
-            -DKILN_VERIFY_RUN_SECONDS="$run_seconds" \
+            "${all_parts[@]}" -DKILN_VERIFY_RUN_SECONDS="$run_seconds" \
             >"$logs/configure-$preset.log" 2>&1 \
         && cmake --build --preset "$preset" 2>&1 | progress "$logs/build-$preset.log"; then
         pass "$preset builds without warnings"
     else
-        fail "$preset build (full log: $logs/build-$preset.log)"
-        grep -E "error|warning:" "$logs/build-$preset.log" "$logs/configure-$preset.log" | grep -v "_deps/" | head -40
+        fail "$preset build (full logs: $logs/{configure,build}-$preset.log; no build log when configuring failed)"
+        grep -isE "error|warning:" "$logs/build-$preset.log" "$logs/configure-$preset.log" | grep -v "_deps/" | head -40
     fi
 done
 

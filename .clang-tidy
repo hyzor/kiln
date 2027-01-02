@@ -57,8 +57,8 @@ Checks: >
 WarningsAsErrors: '*'
 # Only our own code; third-party code (FetchContent, system headers) is never analyzed.
 # By folder, not by the name of the checkout, which can be anything.
-HeaderFilterRegex: '.*/(include/kiln|src|tests|examples)/.*'
-ExcludeHeaderFilterRegex: '.*/_deps/.*'
+HeaderFilterRegex: '.*[/\\](include[/\\]kiln|src|tests|examples)[/\\].*'
+ExcludeHeaderFilterRegex: '.*[/\\]_deps[/\\].*'
 FormatStyle: none
 
 CheckOptions:

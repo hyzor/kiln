@@ -31,7 +31,8 @@ root="$(escape "$(pwd -P)")"
 # Only our translation units (the compile database also contains every dependency's sources).
 # sanitizer_support.cpp overrides libc symbols on purpose and is excluded.
 filter="^$root/(src|tests|examples)/.*\.cpp$"
-expected=1
+# Every source on disk: one that CMake doesn't know would otherwise go unchecked.
+expected=$(find src tests examples -name '*.cpp' | wc -l)
 if [[ $changed -eq 1 ]]; then
     # A failing git diff (e.g. no origin/main) must not look like "nothing changed".
     if ! changed_files="$(git diff --name-only --diff-filter=d origin/main -- src include tests examples)"; then

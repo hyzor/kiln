@@ -76,7 +76,8 @@ Decisions and findings are in the [handbook](docs/HANDBOOK.md). Comments that ci
 
 ## Working on Kiln
 
-[AGENTS.md](AGENTS.md) has the rules, for people and agents alike. `tools/verify.sh` (Windows: `tools\verify.ps1`) runs every check a change must pass.
+[AGENTS.md](AGENTS.md) has the rules, for people and agents alike. `tools/verify.sh` (Windows: `tools\verify.ps1`) runs the builds, clang-tidy and the tests; AGENTS.md
+lists what else a change needs.
 
 ## Licence
 

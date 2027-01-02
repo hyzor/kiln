@@ -74,9 +74,10 @@ if (Test-Path (Join-Path $VulkanRoot 'Bin/glslc.exe')) {
 # The validation layer: the SDK installer registers it, but a cache restores files, not registry entries, so it is
 # registered on every run. In HKLM, because the runner's steps run elevated and the loader ignores VK_LAYER_PATH for
 # elevated processes (as for drivers, HANDBOOK F-041). Without it, Debug runs would request validation and get none.
-$layer = Get-ChildItem $VulkanRoot -Recurse -Filter 'VkLayer_khronos_validation.json' | Select-Object -First 1
-if (-not $layer) { throw "VkLayer_khronos_validation.json not found under $VulkanRoot" }
-& reg.exe add 'HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers' /v $layer.FullName /t REG_DWORD /d 0 /f
+$layer = Join-Path $VulkanRoot 'Bin/VkLayer_khronos_validation.json' # not Bin32's
+if (-not (Test-Path $layer)) { throw "$layer not found" }
+$layer = (Resolve-Path $layer).Path
+& reg.exe add 'HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers' /v $layer /t REG_DWORD /d 0 /f
 if ($LASTEXITCODE -ne 0) { throw "registering the validation layer failed ($LASTEXITCODE)" }
 
 foreach ($dir in $llvmBin, $cmakeBin, $ninjaDir, $sccacheDir, (Join-Path $VulkanRoot 'Bin')) {

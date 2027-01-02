@@ -69,12 +69,13 @@ foreach ($required in 'cmake', 'ctest') {
 if ($failures -gt 0) { Remove-Item $logs -Recurse -Force -ErrorAction SilentlyContinue; exit 1 }
 
 try {
-    # Force the checks on: a build directory configured earlier with them disabled would otherwise keep the
-    # cached values, and a build without sanitizers would "pass" the sanitizer check.
+    # Force the checks, the tests and every part on: a build directory configured earlier without them would otherwise keep
+    # the cached values, and a build without sanitizers or tests would "pass".
+    $allParts = 'PHYSICS', 'AUDIO', 'UI', 'DEBUG_UI', 'BUILD_TESTS', 'BUILD_EXAMPLES' | ForEach-Object { "-DKILN_$_=ON" }
     foreach ($preset in $presets) {
         Write-Host "== Build $preset"
         cmake --preset $preset -DKILN_SANITIZE=ON -DKILN_WARNINGS_AS_ERRORS=ON -DKILN_TRACK_ALLOCATIONS=ON `
-                "-DKILN_VERIFY_RUN_SECONDS=$RunSeconds" *> "$logs/configure-$preset.log"
+                @allParts "-DKILN_VERIFY_RUN_SECONDS=$RunSeconds" *> "$logs/configure-$preset.log"
         $configureOk = Test-NativeOk
         if ($configureOk) {
             cmake --build --preset $preset 2>&1 | Tee-Object "$logs/build-$preset.log" | Show-Progress
@@ -83,7 +84,7 @@ try {
         if ($configureOk) {
             Pass "$preset builds without warnings"
         } else {
-            Fail "$preset build (full log: $logs/build-$preset.log)"
+            Fail "$preset build (full logs: configure-$preset.log and build-$preset.log in $logs; no build log when configuring failed)"
             Get-Content "$logs/build-$preset.log", "$logs/configure-$preset.log" -ErrorAction SilentlyContinue |
                 Select-String -Pattern 'error|warning:' | Where-Object { $_.Line -notmatch '_deps/' } |
                 Select-Object -First 40 | ForEach-Object { Write-Host $_.Line }

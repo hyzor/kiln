@@ -9,7 +9,8 @@ Kiln was developed in [hyzor/taw](https://github.com/hyzor/taw) until 2027-01-02
 **Decision (user):** Kiln is a project of its own, driven by visual demos that live in `demos/`. Taw takes it as a submodule at a pinned commit and stays a
 first-class game on it. Supersedes A-116, which kept Kiln in Taw until a second project changed it: the demos do.
 **Price, accepted:** a change to both is two PRs, this repository's first.
-**Merge commits only:** Taw's pin must be on `main`, and a squash or rebase would give a commit it was tried with another hash.
+**Merge commits only, here:** Taw pins a commit that must be on this repository's `main`. A squash or rebase would change the hash of a commit that Taw
+was tried with on a branch.
 
 ## K-002 · 2027-01-02 · Parts are static libraries chosen at build time
 **Decision:** `kiln::core` and `kiln::render` are always built; `physics`, `audio`, `ui` and `debug_ui` can be off, and then the libraries only they need aren't

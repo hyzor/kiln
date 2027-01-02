@@ -6,7 +6,7 @@ generated visual demos, and [Taw](https://github.com/hyzor/taw) is a first-class
 > **Live document.** Status markers: ✅ done · 🚧 in progress · ⏳ planned. Decisions and findings are in [HANDBOOK.md](HANDBOOK.md), measurements in
 > [PERF.md](PERF.md). What was done before 2027-01-02 is in [Taw's plan history](https://github.com/hyzor/taw/blob/main/docs/plan-history.md).
 
-**Now:** step 1, the render graph, after Taw has switched to the submodule.
+**Now:** first Taw has to switch to the submodule (its plan, step 23.2d); then step 1, the render graph.
 
 ## Approach
 - **A small render graph:** a pass names the images and buffers it reads and writes; the graph places the barriers, shares memory between short-lived

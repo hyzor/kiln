@@ -226,7 +226,7 @@ easy to introduce and hard to find later. Prevent them by construction, and dete
 - The verify wrapper for the OS used (`tools/verify.sh` on Linux, `tools\verify.ps1` on Windows) must pass
   before every PR: it builds Debug and Release and checks exit codes, sanitizer reports,
   the GPU leak check and validation messages for the self tests and short runs of the examples. CI runs the same runtime
-  checks on every PR (`runtime (lavapipe, sanitizers)` job: Debug, software Vulkan, no GPU or display needed);
+  checks on every PR that changes code (`runtime (lavapipe, sanitizers)` job: Debug, software Vulkan, no GPU or display needed);
   when it fails, download the `runtime-logs` artifact for the full output.
 - Code paths that create and destroy resources at runtime (resize, minimize/restore, swapchain recreation,
   scene reload) must be exercised manually or by a test before claiming done; say which ones were exercised.
@@ -247,13 +247,13 @@ tools/verify.sh        # Linux: builds Debug + Release, runs clang-tidy, the tes
 tools\verify.ps1       # Windows: the same steps with the windows-* presets
 ```
 
-- **While working on one thing,** run only its tests: `kiln-tests <topic>` (the topics are the files in `tests/`; an unknown name lists them; on Linux with
+- **While working on one thing,** run only its tests: `kiln-tests <topic>` (an unknown name lists the topics; on Linux with
   `SDL_VIDEO_DRIVER=offscreen`, so no window opens). Run them all before the push.
 - **Keep the tests small:** one per behaviour. Always worth a test: what the GPU draws, leaks, and bugs that really happened.
 - Warnings and clang-tidy findings are errors; fix them, don't suppress them. Accept a finding only with `// NOLINT(check-name)` and a reason on the line above.
 - **Rendering changes:** zero validation messages in Debug, and look at the picture. Say in the PR what you looked at.
 - **Performance-sensitive changes:** compare with the numbers in `docs/PERF.md`.
-- **CI** runs on every PR: `build (clang debug)`, `build (clang release)` (also core and render alone), `build (gcc release)`, `build (windows release)`, `clang-tidy`,
+- **CI** runs on every PR that changes code: `build (clang debug)`, `build (clang release)` (also core and render alone), `build (gcc release)`, `build (windows release)`, `clang-tidy`,
   `runtime (lavapipe, sanitizers)` and `runtime (windows, lavapipe)`. They are required and match by name: a PR that renames, removes or adds a job must say so
   and ask the user to update the ruleset. Docs-only PRs skip them.
 - **Workflow changes:** run `docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint` and `uvx zizmor .github/workflows/<file>`, and add no findings.

@@ -8,8 +8,6 @@ the PR that fixes it.
 - [ ] A failed ImGui Vulkan device-object creation or descriptor allocation doesn't fail `DebugUi::create`
   ([taw #102](https://github.com/hyzor/taw/pull/102#discussion_r4984211771),
   [taw #104](https://github.com/hyzor/taw/pull/104#discussion_r4985201733)).
-- [ ] The ImGui pipeline isn't rebuilt when the swapchain format changes
-  ([taw #102](https://github.com/hyzor/taw/pull/102#discussion_r4984211776)).
 - [ ] SDL text input stays on when the panel closes mid-entry
   ([taw #102](https://github.com/hyzor/taw/pull/102#discussion_r4984396858)).
 - [ ] Mouse-button releases aren't forwarded to ImGui while the panel is closed (a drag released after the toggle key sticks)
